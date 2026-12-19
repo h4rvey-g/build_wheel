@@ -168,9 +168,11 @@ def seatbelt_profile(
 
     root = project_root.resolve()
     read_paths = [_project_path(root, path) for path in role.permissions.read]
-    read_paths.extend(system_read)
+    for path in system_read:
+        read_paths.extend((path, path.resolve()))
     write_paths = [_project_path(root, path) for path in role.permissions.write]
-    write_paths.extend(system_write)
+    for path in system_write:
+        write_paths.extend((path, path.resolve()))
     lines = [
         "(version 1)",
         "(allow default)",
@@ -202,6 +204,45 @@ def existing_cli_paths(cli: str) -> tuple[Path, ...]:
     return tuple(path for path in candidates if path.exists())
 
 
+def prepare_pi_agent_dir(agent_dir: Path) -> None:
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    source_dir = Path.home() / ".pi" / "agent"
+    for name in ("auth.json", "models.json", "models-store.json"):
+        source = source_dir / name
+        target = agent_dir / name
+        if source.exists() and not target.exists():
+            target.write_bytes(source.read_bytes())
+            target.chmod(0o600)
+    settings_source = source_dir / "settings.json"
+    settings_target = agent_dir / "settings.json"
+    if settings_source.exists() and not settings_target.exists():
+        try:
+            settings = json.loads(settings_source.read_text())
+            settings.pop("packages", None)
+            settings_target.write_text(json.dumps(settings, indent=2) + "\n")
+        except (OSError, json.JSONDecodeError):
+            settings_target.write_bytes(settings_source.read_bytes())
+        settings_target.chmod(0o600)
+
+
+def cli_runtime_paths(cli: str) -> tuple[Path, ...]:
+    """Return read-only executable dependencies without exposing session storage."""
+    if cli != "pi":
+        return ()
+    home = Path.home()
+    launcher = home / ".pi" / "agent" / "bin" / "pi"
+    current_file = home / ".pi" / "agent" / "install" / "current-version"
+    paths = [launcher, current_file]
+    try:
+        version = current_file.read_text().strip()
+    except OSError:
+        return tuple(path for path in paths if path.exists())
+    release = home / ".pi" / "agent" / "install" / "releases" / version
+    node = home / ".local" / "share" / "pi-node" / "current"
+    paths.extend((release, node))
+    return tuple(path for path in paths if path.exists())
+
+
 class SubprocessRunner:
     """Run an installed coding CLI through Anthropic Sandbox Runtime."""
 
@@ -211,7 +252,7 @@ class SubprocessRunner:
         self.sandbox = sandbox
         self.network_mode = network_mode
 
-    def _command(self, request: AgentRequest, session_dir: Path) -> list[str]:
+    def _command(self, request: AgentRequest, session_dir: Path, agent_dir: Path) -> list[str]:
         prompt = request.prompt
         if request.cli == "pi":
             command = [
@@ -219,6 +260,10 @@ class SubprocessRunner:
                 "--print",
                 "--mode",
                 "json",
+                "--agent-dir",
+                str(agent_dir),
+                "--no-extensions",
+                "--no-mcp",
                 "--session-id",
                 request.session_id,
                 "--session-dir",
@@ -250,17 +295,22 @@ class SubprocessRunner:
         settings_path = runtime_dir / "sandbox" / f"{request.role_name}-{request.task.id}.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         session_dir = Path.home() / ".build_wheel" / "sessions" / self.run_id / request.role_name
+        agent_dir = session_dir / "agent"
         temporary_dir = session_dir / "tmp"
         session_dir.mkdir(parents=True, exist_ok=True)
+        agent_dir.mkdir(parents=True, exist_ok=True)
         temporary_dir.mkdir(parents=True, exist_ok=True)
+        if request.cli == "pi":
+            prepare_pi_agent_dir(agent_dir)
         if request.cli == "codex":
             auth = Path.home() / ".codex" / "auth.json"
             link = session_dir / "auth.json"
             if auth.exists() and not link.exists():
                 link.symlink_to(auth)
-        system_read = (session_dir, temporary_dir, *existing_cli_paths(request.cli))
+        config_paths = () if request.cli == "pi" else existing_cli_paths(request.cli)
+        system_read = (session_dir, temporary_dir, *config_paths, *cli_runtime_paths(request.cli))
         system_write = (session_dir, temporary_dir)
-        agent_command = self._command(request, session_dir)
+        agent_command = self._command(request, session_dir, agent_dir)
         if backend == "seatbelt":
             profile = seatbelt_profile(project_root, role, system_read, system_write, temporary_dir)
             command = [sandbox_binary, "-p", profile, *agent_command]

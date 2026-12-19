@@ -3,12 +3,29 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from build_wheel.models import Permissions, Role, Task
-from build_wheel.runner import AgentRequest, AgentResult, SubprocessRunner, parse_messages, seatbelt_profile, srt_settings
+from build_wheel.runner import AgentRequest, AgentResult, SubprocessRunner, parse_messages, prepare_pi_agent_dir, seatbelt_profile, srt_settings
 
 
 class RunnerTests(unittest.TestCase):
+    def test_pi_agent_state_is_copied_without_user_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            source = home / ".pi" / "agent"
+            target = home / ".build_wheel" / "role" / "agent"
+            source.mkdir(parents=True)
+            (source / "auth.json").write_text("{}")
+            (source / "models.json").write_text('{"providers": {}}')
+            (source / "models-store.json").write_text('{"openai": {}}')
+            (source / "settings.json").write_text('{"packages": {"private": {}}, "defaultProvider": "openai"}')
+            with patch("build_wheel.runner.Path.home", return_value=home):
+                prepare_pi_agent_dir(target)
+            self.assertEqual((target / "auth.json").read_text(), "{}")
+            self.assertNotIn("packages", (target / "settings.json").read_text())
+            self.assertFalse((target / "auth.json").is_symlink())
+
     def test_srt_policy_denies_home_and_allows_role_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
