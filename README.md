@@ -101,6 +101,8 @@ build-wheel start .   # start, or continue a stopped, failed, blocked, or crashe
 build-wheel tui .     # review, start, and watch the run
 build-wheel status .  # raw run state as JSON
 build-wheel stop .    # stop after the running tasks finish
+build-wheel approve . # go back as a gate task proposed, then continue
+build-wheel reject .  # keep the results instead, then continue
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
@@ -117,7 +119,10 @@ activity with the reason. `status` reports a run whose runner process died as
 `prepare` and `resume` remain as aliases of `check` and `start`.
 
 `tui` is one screen: the run order on the left, details for the selected row
-on the right, and activity, newest first, at the bottom. The `project` row
+on the right, and activity, newest first, at the bottom. `r` switches the left
+side between the run order and the roles: each role's working instances, paths,
+who it messages and hears from, its collaborations, the reviews it does or gets,
+the work it may send back, and its tasks. The `project` row
 shows the plan check (contact edges that may never deliver, collaboration
 members that can't reach each other, paths two roles can write, roles that can
 read `.env`), the acceptance checks, and the brief. A
@@ -125,9 +130,9 @@ task row shows its dependencies, permissions, inbox, last error or blocker, and
 prompt.
 Messages appear in the activity with the task that will read them, since a role
 reads its inbox only when its next task starts. The footer shows only the keys
-that work in the current state: `s` start or continue, `x` stop, `e` edit the
-plan, `f` filter activity to the selected role. Starting and stopping take two
-presses. Runner output goes to `.build_wheel/runner.log`. pi transcripts go
+that work in the current state: `s` start or continue, `x` stop, `a` approve or
+`n` reject a proposed rerun, `e` edit the plan, `f` filter activity to the
+selected role. Starting, stopping, and deciding take two presses. Runner output goes to `.build_wheel/runner.log`. pi transcripts go
 to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
 Code and Codex transcripts go to their usual storage.
 
@@ -148,10 +153,42 @@ Roles are intentionally small:
 
 The runtime validates project-relative paths, makes writes readable, and
 rejects contacts that are not present in the plan. Tasks whose dependencies are
-done run in parallel, up to `runtime.parallel` (default 3). Tasks of one role
-take turns, since a role is one agent session, and so do tasks of roles whose
-write paths overlap. A message is sure to be read only by a task that depends on
-the sender's task.
+done run in parallel, up to `runtime.parallel` (default 3). Each role has
+`instances` agent sessions (default 1), so that many of its tasks can run at
+once; tasks that write a common path take turns. A message is sure to be read
+only by a task that depends on the sender's task.
+
+## Task options
+
+A task needs an `id` and a `prompt`. The rest is optional and composes freely:
+
+```json
+{
+  "id": "draw",
+  "role": "analyst",
+  "prompt": "Plot the primary comparison from the frozen tables.",
+  "depends_on": ["analyze"],
+  "write": ["reports/figures/primary"],
+  "review": {"by": "figure-audit", "prompt": "Check the exported PDFs at print size."},
+  "gate": {"may_rerun_from": ["lock"], "approve": "human"}
+}
+```
+
+- `role`: who does it. Leave it out and the coordinator picks a role once the
+  task's dependencies are done; `check` can't verify that task's permissions.
+- `write`: the task's own write paths, inside its role's. The sandbox and the
+  scheduler use them instead of the role's, so tasks of one role that write
+  different paths run side by side on separate instances.
+- `review`: another role reviews the work inside the task. The worker and the
+  reviewer take turns until the reviewer emits a pass, with no limit on rounds;
+  the worker revises in its own session, and tasks that depend on this one wait
+  for the pass. Other tasks keep running meanwhile.
+- `gate`: the task may send the work back to an upstream task. That task and
+  everything after it run again as the next iteration; results are kept, and
+  later prompts say what was superseded and why. With `"approve": "human"`
+  (the default) the run waits for `approve` or `reject`; `"auto"` applies it at
+  once. Use human approval wherever redoing work could bias the result, such as
+  after an analysis protocol is locked.
 
 Split roles by feature area, never by layer. A backend role and a frontend role
 for one feature can't verify anything until both halves land, and the contract

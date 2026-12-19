@@ -20,6 +20,9 @@ MESSAGE_PREFIX = "BUILD_WHEEL_MESSAGE "
 TASK_PREFIX = "BUILD_WHEEL_TASK "
 BLOCKED_PREFIX = "BUILD_WHEEL_BLOCKED "
 RECOVERY_PREFIX = "BUILD_WHEEL_RECOVERY "
+REVIEW_PREFIX = "BUILD_WHEEL_REVIEW "
+RERUN_PREFIX = "BUILD_WHEEL_RERUN "
+ASSIGN_PREFIX = "BUILD_WHEEL_ASSIGN "
 # Sized for the longest legitimate silent step (a full test suite, a long answer), not for noticing a hang fast:
 # killing a healthy agent throws its work away, while a late kill only costs waiting.
 IDLE_TIMEOUT = 2 * 60 * 60
@@ -27,7 +30,7 @@ IDLE_TIMEOUT = 2 * 60 * 60
 # shortcut: assumes the pi session survives between tasks; check for its file if sessions ever get pruned.
 RESUMING_CLIS = ("pi",)
 # Shared by every agent prompt, whatever the role. Keep the words "first", "second" and "built" out: graph tests look for them in prompts.
-WORKING_RULES = """You are one agent in a build_wheel run. Several coding agents, one per role, are building this project together from the approved plan in .build_wheel/plan.json. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
+WORKING_RULES = """You are one agent in a build_wheel run. Several coding agents, each working as one of the plan's roles, are building this project together from the approved plan in .build_wheel/plan.json. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
 
 Rules for every role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
@@ -260,6 +263,32 @@ def parse_blocked(output: str) -> str | None:
     return None
 
 
+def first_marker(output: str, prefix: str, field: str) -> dict | None:
+    """The JSON object on the first `prefix` line that has a non-empty string `field`."""
+    for _, value in marker_values(output, prefix):
+        if isinstance(value, dict) and isinstance(value.get(field), str) and value[field].strip():
+            return value
+    return None
+
+
+def parse_review(output: str) -> tuple[str, str] | None:
+    """(verdict, notes) from the first valid BUILD_WHEEL_REVIEW line."""
+    for _, value in marker_values(output, REVIEW_PREFIX):
+        if isinstance(value, dict) and value.get("verdict") in ("pass", "revise"):
+            notes = value.get("notes")
+            return value["verdict"], notes.strip() if isinstance(notes, str) else ""
+    return None
+
+
+def parse_assignments(output: str) -> dict[str, str]:
+    """task id -> role from BUILD_WHEEL_ASSIGN lines; the first line for a task wins."""
+    assignments: dict[str, str] = {}
+    for _, value in marker_values(output, ASSIGN_PREFIX):
+        if isinstance(value, dict) and all(isinstance(value.get(key), str) for key in ("task", "role")):
+            assignments.setdefault(value["task"], value["role"])
+    return assignments
+
+
 def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: list[Message]) -> str:
     """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh."""
     def listing(items: list[Message]) -> str:
@@ -276,7 +305,8 @@ def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: l
         return "\n".join(lines)
 
     messages = listing(new) or "(none)"
-    if earlier and request.cli not in RESUMING_CLIS:
+    # With several instances, another instance's session may have read them, so this one hasn't seen them.
+    if earlier and (request.cli not in RESUMING_CLIS or role.instances > 1):
         messages += f"\n\nEarlier messages, already read in previous tasks:\n{listing(earlier)}"
     task_instruction = ""
     if request.role_name == "coordinator":
@@ -284,6 +314,14 @@ def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: l
             "\nTo add a bounded task, emit one line exactly in this form:\n"
             f"{TASK_PREFIX}{{\"id\":\"task-id\",\"role\":\"role-id\",\"prompt\":\"task\",\"depends_on\":[],\"collaboration_id\":\"collaboration-id\"}}\n"
             "Only existing roles and collaborations may be assigned. A dependency may refer to another task in the same batch.\n"
+        )
+    gate = request.task.gate
+    if gate:
+        task_instruction += (
+            "\nIf the work so far must be redone, emit one line exactly in this form, naming one of "
+            f"{list(gate.may_rerun_from)}. That task and every task after it run again:\n"
+            f"{RERUN_PREFIX}{{\"from\":\"task-id\",\"reason\":\"why the work must be redone\"}}\n"
+            + ("A person approves the rerun before it takes effect.\n" if gate.approve == "human" else "")
         )
     collaboration = request.task.collaboration_id or "(none)"
     collaboration_value = json.dumps(request.task.collaboration_id)

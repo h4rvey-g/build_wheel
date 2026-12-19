@@ -1,4 +1,4 @@
-"""One screen to review a plan, start the run, and watch it: run order | details | activity."""
+"""One screen to review a plan, start the run, and watch it: run order or roles | details | activity."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import shlex
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +17,8 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import DataTable, Footer, Static
 
 from .activity import RunStore
-from .cli import LaunchError, launch
-from .models import Plan, PlanError, Task, ancestors, run_order
+from .cli import LaunchError, decide, launch
+from .models import Plan, PlanError, Task, ancestors, effective_role, run_order
 from .plan import check_plan, load_plan, plan_path
 
 TASK_STYLE = {
@@ -38,6 +38,11 @@ EVENTS = {
     "task_blocked": ("⊘", "red", "{role} is blocked on {task}, needs: {detail}"),
     "marker_rejected": ("⚠", "yellow", "{role} line dropped in {task}: {detail}"),
     "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
+    "task_assigned": ("→", "cyan", "{task} assigned to {role} {detail}"),
+    "review_round": ("⟲", "magenta", "{role} reviewed {task}, {detail}"),
+    "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
+    "rerun_rejected": ("■", "", "{task}: a person {detail}"),
+    "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
     "recovery_retry": ("↻", "magenta", "recovery retries {task}"),
     "recovery_stopped": ("■", "red", "recovery stopped the run at {task}"),
     "recovery_failed": ("✗", "red", "recovery failed on {task}: {detail}"),
@@ -57,6 +62,8 @@ class TaskView:
     ended: float | None = None
     error: str = ""
     dynamic: bool = False
+    instance: int | None = None  # which instance of a multi-instance role runs it, from its last start
+    reviews: list[str] = field(default_factory=list)  # review rounds of its current run, oldest first
 
 
 @dataclass
@@ -71,6 +78,8 @@ class RunView:
     findings: list[tuple[str, str]] = field(default_factory=list)
     started_at: float | None = None
     stop_requested: bool = False
+    iteration: int = 1
+    proposal: dict | None = None  # a rerun waiting for a person
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -105,6 +114,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
         status = "runner exited"
     view = RunView(root, now or time.time(), status, events=events, started_at=state.get("started_at"))
     view.stop_requested = store.stop_requested()
+    view.iteration, view.proposal = state.get("iteration", 1), state.get("proposal")
     try:
         view.plan = load_plan(plan_path(root))
     except PlanError as exc:
@@ -120,12 +130,19 @@ def load_view(root: Path, now: float | None = None) -> RunView:
             continue
         if task.id not in static_ids:
             tasks.append(task)
+    assignments = state.get("assignments", {})
+    tasks = [replace(task, role=assignments.get(task.id)) if task.role is None and assignments.get(task.id) in view.plan.roles else task for task in tasks]
     ordered = run_order(tasks)
     ordered += [task for task in tasks if task not in ordered]  # tasks that can never run go last
     lifecycle: dict[str, list[dict[str, Any]]] = {}
+    reviews: dict[str, list[str]] = {}
     for event in events:
         if event.get("event") in ("task_started", "task_completed", "task_failed", "task_blocked"):
             lifecycle.setdefault(event.get("task"), []).append(event)
+        if event.get("event") == "task_started":
+            reviews[event.get("task")] = []  # rounds count per run of the task
+        elif event.get("event") == "review_round":
+            reviews.setdefault(event.get("task"), []).append(event.get("detail", ""))
     completed = set(state.get("completed", []))
     for task in ordered:
         mine = lifecycle.get(task.id, [])
@@ -148,6 +165,8 @@ def load_view(root: Path, now: float | None = None) -> RunView:
                 ended=mine[-1]["time"] if last in ("task_completed", "task_failed", "task_blocked") else None,
                 error=next((event.get("detail", "") for event in reversed(mine) if event["event"] in ("task_failed", "task_blocked")), ""),
                 dynamic=task.id not in static_ids,
+                instance=next((event.get("instance") for event in reversed(mine) if event["event"] == "task_started"), None),
+                reviews=reviews.get(task.id, []),
             )
         )
     return view
@@ -211,9 +230,11 @@ def render_header(view: RunView) -> Text:
         text.append("  " + "█" * filled, "green")
         text.append("░" * (16 - filled), "grey35")
         text.append(f" {done}/{total}", "bold")
+        if view.iteration > 1:
+            text.append(f"   iteration {view.iteration}", "magenta")
         for item in view.tasks:
             if item.status == "running":
-                text.append(f"   ● {item.task.id} · {item.task.role} · {_duration(view.now - item.starts[-1])}", "yellow")
+                text.append(f"   ● {item.task.id} · {_worker(item)} · {_duration(view.now - item.starts[-1])}", "yellow")
             elif item.status == "blocked":
                 text.append(f"   ⊘ {item.task.id} needs: {item.error}", "red")
         finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
@@ -223,7 +244,14 @@ def render_header(view: RunView) -> Text:
             "running": ("stopping after the running tasks" if view.stop_requested else "", "bold dark_orange"),
             "completed": (f"finished in {_duration(finished['time'] - view.started_at)}" if finished and view.started_at else "", "green"),
             "failed": (f"{failure.get('task', '')}: {failure.get('detail', '')}", "red"),
-            "blocked": ("s to continue once done" if waiting_on_people else "no remaining task has its dependencies done", "red"),
+            "blocked": (
+                "a approves going back, n keeps the results"
+                if view.proposal
+                else "s to continue once done"
+                if waiting_on_people
+                else "no remaining task has its dependencies done",
+                "red",
+            ),
             "stopped": ("stopped on request · s to continue", "dark_orange"),
             "runner exited": ("the runner process is gone (see .build_wheel/runner.log) · s to continue", "bold red"),
         }.get(view.status, ("", ""))
@@ -241,18 +269,91 @@ def render_header(view: RunView) -> Text:
     return text
 
 
-def task_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
-    """Rows of (mark, task, time, role), led by the project row."""
+def _worker(item: TaskView) -> str:
+    """Who does the task: its role, the instance when the role has several, or a dash before the coordinator picks."""
+    if item.task.role is None:
+        return "—"
+    return f"{item.task.role}#{item.instance}" if item.instance else item.task.role
+
+
+def _project_row(view: RunView) -> tuple[str, tuple[Text, Text, Text, Text]]:
     levels = {level for level, _ in view.findings}
     mark = ("✗", "red") if "error" in levels or view.plan is None else ("⚠", "yellow") if levels else ("◆", "cyan")
-    rows = [("project", (Text(*mark), Text("project", "bold cyan"), Text(""), Text("plan check · brief", "dim")))]
+    return "project", (Text(*mark), Text("project", "bold cyan"), Text(""), Text("plan check · brief", "dim"))
+
+
+def task_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
+    """Rows of (mark, task, time, role), led by the project row."""
+    rows = [_project_row(view)]
     for item in view.tasks:
         symbol, color = TASK_STYLE[item.status]
         elapsed = Text(_duration(_task_time(view, item)), color if item.status == "running" else "", justify="right")
+        if item.reviews:
+            elapsed = Text(f"⟲{len(item.reviews)} ", "magenta", justify="right") + elapsed
         if len(item.starts) > 1:
             elapsed = Text(f"↻{len(item.starts) - 1} ", "magenta", justify="right") + elapsed
-        rows.append((item.task.id, (Text(symbol, color), Text(item.task.id), elapsed, Text(item.task.role, "dim"))))
+        rows.append((item.task.id, (Text(symbol, color), Text(item.task.id), elapsed, Text(_worker(item), "dim"))))
     return rows
+
+
+ROLE_KEY = "role:"  # row keys of the roles page, apart from task ids
+
+
+def role_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
+    """Rows of (mark, role, instances working, tasks done), led by the project row."""
+    rows = [_project_row(view)]
+    for name, role in (view.plan.roles.items() if view.plan else ()):
+        mine = [item for item in view.tasks if item.task.role == name]
+        working = sum(item.status == "running" for item in mine)
+        reviewing = sum(item.status == "running" and item.task.review is not None and item.task.review.by == name for item in view.tasks)
+        symbol, color = ("●", "yellow") if working or reviewing else ("⊘", "red") if any(item.status == "blocked" for item in mine) else ("○", "grey50")
+        done = sum(item.status == "done" for item in mine)
+        rows.append(
+            (
+                ROLE_KEY + name,
+                (Text(symbol, color), Text(name), Text(f"{working}/{role.instances}", justify="right"), Text(f"{done}/{len(mine)} tasks", "dim")),
+            )
+        )
+    return rows
+
+
+def render_role(view: RunView, name: str) -> Text:
+    plan = view.plan
+    role = plan.roles[name]
+    text = Text()
+    text.append(f"{name}  ", "bold")
+    mine = [item for item in view.tasks if item.task.role == name]
+    running = [item for item in mine if item.status == "running"]
+    text.append(f"{len(running)} of {role.instances} instance{'s' * (role.instances != 1)} working", "yellow" if running else "dim")
+    text.append(f"\n{role.prompt}\n", "")
+    for item in running:
+        text.append(f"\n● {_worker(item)} on {item.task.id} · {_duration(_task_time(view, item))}", "yellow")
+    writes = role.permissions.write
+    reads = [path for path in role.permissions.read if path not in writes]
+    senders = [other for other, peer in plan.roles.items() if name in peer.permissions.contact]
+    text.append("\n\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
+    text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
+    text.append("\nmessages to  " + (", ".join(role.permissions.contact) or "nobody"))
+    text.append("\nmessages from " + (", ".join(senders) or "nobody"))
+    collaborations = [f"{item.id} (owner {item.owner})" for item in plan.collaborations.values() if name in item.participants]
+    if collaborations:
+        text.append("\ncollaborations " + ", ".join(collaborations))
+    reviewed_by = sorted({item.task.review.by for item in mine if item.task.review})
+    reviews_for = [item.task.id for item in view.tasks if item.task.review and item.task.review.by == name]
+    if reviewed_by:
+        text.append("\nreviewed by  " + ", ".join(reviewed_by), "magenta")
+    if reviews_for:
+        text.append("\nreviews      " + ", ".join(reviews_for), "magenta")
+    gates = [f"{item.task.id} → {', '.join(item.task.gate.may_rerun_from)}" for item in mine if item.task.gate]
+    if gates:
+        text.append("\nmay send back " + "; ".join(gates), "magenta")
+    text.append("\n\nTasks\n", "bold")
+    for item in mine:
+        symbol, color = TASK_STYLE[item.status]
+        text.append(f"{symbol} {item.task.id}  ", color)
+    if not mine:
+        text.append("none yet" + ("; the coordinator may assign some" if any(item.task.role is None for item in view.tasks) else ""), "dim")
+    return text
 
 
 def render_project(view: RunView) -> Text:
@@ -283,9 +384,20 @@ def render_project(view: RunView) -> Text:
 def render_task(view: RunView, task_id: str) -> Text:
     item = next(item for item in view.tasks if item.task.id == task_id)
     plan = view.plan
-    role = plan.roles[item.task.role]
-    runtime = plan.role_runtime.get(item.task.role, {})
     symbol, color = TASK_STYLE[item.status]
+    if item.task.role is None:
+        text = Text()
+        text.append(f"{item.task.id}  ", "bold")
+        text.append(f"{symbol} {item.status}", color)
+        text.append("\nno role yet: the coordinator picks one once its dependencies are done", "cyan")
+        text.append("\nneeds        " + (", ".join(item.task.depends_on) or "nothing, can run first"))
+        if item.error:
+            text.append(f"\nblocked on   {item.error}", "red")
+        text.append("\n\nPrompt\n", "bold")
+        text.append(item.task.prompt)
+        return text
+    role = effective_role(plan.roles[item.task.role], item.task)
+    runtime = plan.role_runtime.get(item.task.role, {})
     text = Text()
     text.append(f"{item.task.id}  ", "bold")
     text.append(f"{symbol} {item.status}", color)
@@ -295,7 +407,14 @@ def render_task(view: RunView, task_id: str) -> Text:
     if len(item.starts) > 1:
         text.append(f"  attempt {len(item.starts)}", "magenta")
     model = runtime.get("model") or plan.default_model or "default model"
-    text.append(f"\n{item.task.role} · {runtime.get('cli') or plan.default_cli} · {model}", "dim")
+    text.append(f"\n{_worker(item)} · {runtime.get('cli') or plan.default_cli} · {model}", "dim")
+    if item.task.review:
+        text.append(f"\nreviewed by {item.task.review.by} until it passes", "magenta")
+        for detail in item.reviews:
+            text.append(f"\n  ⟲ {detail}", "magenta")
+    if item.task.gate:
+        approval = "a person approves" if item.task.gate.approve == "human" else "applied at once"
+        text.append(f"\nmay send the work back to {', '.join(item.task.gate.may_rerun_from)} ({approval})", "magenta")
     if item.task.collaboration_id:
         collaboration = plan.collaborations.get(item.task.collaboration_id)
         if collaboration:
@@ -401,6 +520,10 @@ class BuildWheelApp(App[None]):
         ("s", "start", "Start run"),
         ("s", "resume", "Continue run"),
         ("x", "stop", "Stop after the running tasks"),
+        ("a", "approve", "Approve going back"),
+        ("n", "reject", "Keep the results"),
+        ("r", "show_roles", "Roles"),
+        ("r", "show_tasks", "Run order"),
         ("e", "edit", "Edit plan"),
         ("f", "filter", "Filter to this role"),
         ("q", "leave", "Quit"),
@@ -415,6 +538,7 @@ class BuildWheelApp(App[None]):
         running = _running(self.view)
         self.follow = running is not None and self.selected == running.task.id
         self.filtering = False
+        self.roles_page = False
         self._armed: tuple[str, float] | None = None
         self._row_keys: list[str] = []
 
@@ -440,9 +564,10 @@ class BuildWheelApp(App[None]):
         running = _running(self.view)
         if self.follow and running:
             self.selected = running.task.id
-        rows = task_rows(self.view)
+        rows = role_rows(self.view) if self.roles_page else task_rows(self.view)
         keys = [key for key, _ in rows]
         table = self.query_one(DataTable)
+        table.border_title = "Roles" if self.roles_page else "Run order"
         if keys != self._row_keys:
             table.clear()
             for key, cells in rows:
@@ -462,10 +587,18 @@ class BuildWheelApp(App[None]):
 
     def _render_selection(self) -> None:
         is_task = any(item.task.id == self.selected for item in self.view.tasks)
+        is_role = self.selected.startswith(ROLE_KEY) and self.view.plan is not None
         detail = self.query_one("#detail")
-        detail.border_title = "Task" if is_task else "Project"
-        self.query_one("#detail-body", Static).update(render_task(self.view, self.selected) if is_task else render_project(self.view))
-        role = next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None) if self.filtering else None
+        detail.border_title = "Task" if is_task else "Role" if is_role else "Project"
+        if is_task:
+            body = render_task(self.view, self.selected)
+        elif is_role:
+            body = render_role(self.view, self.selected.removeprefix(ROLE_KEY))
+        else:
+            body = render_project(self.view)
+        self.query_one("#detail-body", Static).update(body)
+        selected_role = self.selected.removeprefix(ROLE_KEY) if is_role else next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None)
+        role = selected_role if self.filtering else None
         activity = self.query_one("#activity")
         activity.border_title = f"Activity · {role} only (f: show all)" if role else "Activity · newest first"
         self.query_one("#activity-body", Static).update(render_activity(self.view, role))
@@ -485,8 +618,13 @@ class BuildWheelApp(App[None]):
                 return False
             return True if self.view.plan and not any(level == "error" for level, _ in self.view.findings) else None
         return {
-            "resume": status in ("stopped", "failed", "blocked", "runner exited"),
+            # a run blocked on a proposed rerun waits for a or n; continuing alone would only block again
+            "resume": status in ("stopped", "failed", "runner exited") or (status == "blocked" and not self.view.proposal),
             "stop": running and not self.view.stop_requested,
+            "approve": bool(self.view.proposal),
+            "reject": bool(self.view.proposal),
+            "show_roles": not self.roles_page and self.view.plan is not None,
+            "show_tasks": self.roles_page,
             "edit": not running and plan_path(self.root).exists(),
             "filter": bool(self.view.events),
             "leave": not running,
@@ -525,6 +663,32 @@ class BuildWheelApp(App[None]):
         if self._confirmed("stop", "Press x again to stop after the running tasks"):
             RunStore(self.root).request_stop()
             self.refresh_view()
+
+    def _decide(self, decision: str) -> None:
+        try:
+            self.notify(decide(self.root, decision))
+        except (PlanError, LaunchError) as exc:
+            self.notify(str(exc), severity="error")
+        self.refresh_view()
+
+    def action_approve(self) -> None:
+        if self._confirmed("approve", "Press a again to go back and rerun"):
+            self._decide("approve")
+
+    def action_reject(self) -> None:
+        if self._confirmed("reject", "Press n again to keep the results and go on"):
+            self._decide("reject")
+
+    def _switch_page(self, roles: bool) -> None:
+        self.roles_page, self.follow = roles, False
+        self.selected = "project"
+        self.refresh_view()
+
+    def action_show_roles(self) -> None:
+        self._switch_page(True)
+
+    def action_show_tasks(self) -> None:
+        self._switch_page(False)
 
     def action_edit(self) -> None:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"

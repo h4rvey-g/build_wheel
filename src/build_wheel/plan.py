@@ -5,7 +5,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from .models import Plan, PlanError, Role, ancestors
+from .models import Plan, PlanError, Role, ancestors, covers
 
 
 PLAN_DIR = ".build_wheel"
@@ -39,11 +39,6 @@ def load_preset(name: str) -> Role:
         raise PlanError(f"unknown preset role: {name}") from exc
 
 
-def covers(parent: str, child: str) -> bool:
-    """Whether permission path `parent` includes project path `child`."""
-    return parent in (".", child) or child.startswith(parent + "/")
-
-
 def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     """Problems schema validation can't see. "error" findings block `start`; warnings are advice."""
     findings: list[tuple[str, str]] = []
@@ -52,9 +47,22 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         findings.append(("error", "the brief or acceptance checks are still the `init` template"))
     if "recovery" not in plan.roles:
         findings.append(("warning", "no recovery role, so any task failure ends the run"))
-    idle = [name for name in plan.roles if name not in {task.role for task in plan.tasks} and name != "recovery"]
-    if idle:
+    unassigned = [task.id for task in plan.tasks if task.role is None]
+    if unassigned:
+        findings.append(
+            ("warning", f"the coordinator picks the role at run time, so permissions and messages aren't checked here for: {', '.join(unassigned)}")
+        )
+    # A reviewer works inside the task it reviews, so it sends from there too.
+    workers = {task.id: {task.role, task.review.by if task.review else None} - {None} for task in plan.tasks}
+    idle = [name for name in plan.roles if not any(name in names for names in workers.values()) and name != "recovery"]
+    if idle and not unassigned:
         findings.append(("warning", f"no tasks, so it never runs unless the coordinator adds one: {', '.join(idle)}"))
+    for name, role in plan.roles.items():
+        shared = [task.id for task in plan.tasks if task.role == name and not task.write]
+        if role.instances > 1 and shared:
+            findings.append(
+                ("warning", f"{name} has {role.instances} instances, but these tasks write all of its paths, so they take turns: {', '.join(shared)}")
+            )
     # A role reads its inbox only when one of its tasks starts, and tasks run in parallel, so a message is sure
     # to be read only by a task that depends on the sender's. Recovery runs on failures, at any point.
     before = ancestors(plan.tasks)
@@ -62,7 +70,7 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     dead: dict[str, list[str]] = {}
     for sender, recipient in edges:
         if "recovery" not in (sender, recipient) and not any(
-            sent.role == sender and sent.id in before.get(reader.id, ())
+            sender in workers[sent.id] and sent.id in before.get(reader.id, ())
             for sent in plan.tasks
             for reader in plan.tasks
             if reader.role == recipient
@@ -92,7 +100,7 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         missing = sorted(
             (sender, recipient)
             for sender, recipient in needed
-            if sender != recipient and recipient not in plan.roles[sender].permissions.contact
+            if None not in (sender, recipient) and sender != recipient and recipient not in plan.roles[sender].permissions.contact
         )
         if missing:
             detail = "; ".join(f"{sender} -> {recipient}" for sender, recipient in missing)

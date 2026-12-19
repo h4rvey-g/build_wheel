@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,46 @@ class PlanTests(unittest.TestCase):
         self.assertIn("never runs unless the coordinator adds one: coordinator", messages)
         self.assertIn("two roles can write src/app: git (src/app), qa (src)", messages)
         self.assertIn(".env is readable by coordinator, git, qa", messages)
+
+    def test_instances_task_writes_reviews_gates_and_unassigned_tasks_round_trip_and_are_checked(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["roles"]["analyst"] = {"prompt": "analyse", "instances": 2, "permissions": {"write": ["results"]}}
+        data["tasks"] = [
+            {"id": "lock", "role": "coordinator", "prompt": "lock"},
+            {"id": "draw", "role": "analyst", "prompt": "draw", "depends_on": ["lock"], "write": ["results/draw"], "review": {"by": "qa", "prompt": "fonts"}},
+            {"id": "model", "role": "analyst", "prompt": "model", "depends_on": ["lock"]},
+            {"id": "check", "prompt": "check", "depends_on": ["draw"], "gate": {"may_rerun_from": ["lock"], "approve": "auto"}},
+        ]
+        plan = Plan.from_dict(data)
+        self.assertEqual(Plan.from_dict(plan.to_dict()).to_dict(), plan.to_dict())
+        self.assertEqual((plan.roles["analyst"].instances, plan.tasks[3].role), (2, None))
+        with tempfile.TemporaryDirectory() as directory:
+            messages = "\n".join(message for _, message in check_plan(plan, Path(directory)))
+        self.assertIn("the coordinator picks the role at run time, so permissions and messages aren't checked here for: check", messages)
+        self.assertIn("analyst has 2 instances, but these tasks write all of its paths, so they take turns: model", messages)
+        for change, problem in (
+            (lambda tasks: tasks[1].update(write=["scripts"]), "writes outside its role"),
+            (lambda tasks: tasks[1]["review"].update(by="analyst"), "its own role"),
+            (lambda tasks: tasks[1]["review"].update(by="nobody"), "unknown role 'nobody'"),
+            (lambda tasks: tasks[3]["gate"].update(may_rerun_from=["model"]), "may only rerun tasks it depends on"),
+            (lambda tasks: tasks[3]["gate"].update(approve="sometimes"), "gate.approve"),
+        ):
+            broken = copy.deepcopy(data)
+            change(broken["tasks"])
+            with self.assertRaisesRegex(PlanError, problem):
+                Plan.from_dict(broken)
+        broken = copy.deepcopy(data)
+        broken["roles"]["analyst"]["instances"] = 0
+        with self.assertRaisesRegex(PlanError, "instances"):
+            Plan.from_dict(broken)
+        del broken["roles"]["coordinator"]
+        for role in broken["roles"].values():
+            role["permissions"]["contact"] = []
+        broken["roles"]["analyst"]["instances"] = 1
+        broken["tasks"] = [{"id": "check", "prompt": "check"}]
+        with self.assertRaisesRegex(PlanError, "need a coordinator"):
+            Plan.from_dict(broken)
 
 
 if __name__ == "__main__":

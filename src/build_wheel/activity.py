@@ -22,6 +22,7 @@ class ActivityLog:
         to: str | None = None,
         collaboration_id: str | None = None,
         message_id: str | None = None,
+        instance: int | None = None,
     ) -> None:
         record = {
             "time": time.time(),
@@ -36,6 +37,8 @@ class ActivityLog:
             record["collaboration_id"] = collaboration_id
         if message_id:
             record["message_id"] = message_id
+        if instance:
+            record["instance"] = instance
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as stream:
             stream.write(json.dumps(record, separators=(",", ":")) + "\n")
@@ -54,6 +57,7 @@ class RunStore:
         self.state_path = root / ".build_wheel" / "state.json"
         self.stop_path = root / ".build_wheel" / "stop.request"
         self.pid_path = root / ".build_wheel" / "pid"
+        self.decision_path = root / ".build_wheel" / "decision"
         self.activity = ActivityLog(root / ".build_wheel" / "activity.jsonl")
 
     def load(self) -> dict[str, Any]:
@@ -73,6 +77,19 @@ class RunStore:
 
     def clear_stop(self) -> None:
         self.stop_path.unlink(missing_ok=True)
+
+    def decide(self, decision: str) -> None:
+        """A person's answer to a proposed rerun; the runner applies it, at once if it is running."""
+        self.decision_path.parent.mkdir(parents=True, exist_ok=True)
+        self.decision_path.write_text(decision + "\n")
+
+    def take_decision(self) -> str | None:
+        try:
+            decision = self.decision_path.read_text().strip()
+        except OSError:
+            return None
+        self.decision_path.unlink(missing_ok=True)
+        return decision if decision in ("approve", "reject") else None
 
     def runner_alive(self) -> bool:
         """Whether the runner recorded in the pid file is still running this project.

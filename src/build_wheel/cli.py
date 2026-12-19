@@ -108,6 +108,32 @@ def cmd_status(root: Path) -> int:
     return 0
 
 
+def decide(root: Path, decision: str) -> str:
+    """Answer the proposed rerun; the runner applies it at once, or once continued when it has stopped."""
+    store = RunStore(root)
+    proposal = store.load().get("proposal")
+    if not proposal:
+        raise LaunchError("no rerun is waiting for a decision")
+    store.decide(decision)
+    done = {"approve": "approved the rerun", "reject": "kept the results"}[decision]
+    if store.runner_alive():
+        return f"{done}; the run applies it after its next task finishes"
+    run_id, _ = launch(root)
+    return f"{done}; continued {run_id}"
+
+
+def cmd_decide(decision: str):
+    def command(root: Path) -> int:
+        try:
+            print(decide(root, decision))
+        except (PlanError, LaunchError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return 0
+
+    return command
+
+
 def cmd_stop(root: Path) -> int:
     RunStore(root).request_stop()
     print("stop requested")
@@ -142,6 +168,8 @@ def parser() -> argparse.ArgumentParser:
         ("start", cmd_start, ("resume",)),
         ("status", cmd_status, ()),
         ("stop", cmd_stop, ()),
+        ("approve", cmd_decide("approve"), ()),
+        ("reject", cmd_decide("reject"), ()),
         ("tui", cmd_tui, ()),
         ("_run", cmd_run, ()),
     ):

@@ -52,6 +52,20 @@ class CliTests(unittest.TestCase):
                 popen.assert_called_once()
             self.assertEqual((root / ".build_wheel" / "pid").read_text(), "4242\n")
 
+    def test_approve_and_reject_answer_a_proposed_rerun_and_continue_a_paused_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_checked_project(root)
+            state = root / ".build_wheel" / "state.json"
+            state.write_text(json.dumps({"status": "blocked", "run_id": "r1"}))
+            self.assertEqual(main(["approve", str(root)]), 2)  # nothing proposed
+            state.write_text(json.dumps({"status": "blocked", "run_id": "r1", "proposal": {"gate": "g", "from": "a", "reason": "r"}}))
+            with mock.patch("build_wheel.cli.subprocess.Popen") as popen, mock.patch.object(RunStore, "runner_alive", return_value=False):
+                popen.return_value.pid = 4242
+                self.assertEqual(main(["reject", str(root)]), 0)
+                popen.assert_called_once()
+            self.assertEqual(RunStore(root).take_decision(), "reject")
+
     def test_status_reports_a_run_whose_runner_died(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

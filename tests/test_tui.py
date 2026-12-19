@@ -8,18 +8,19 @@ from unittest import mock
 from build_wheel.activity import RunStore
 from build_wheel.models import Plan
 from build_wheel.plan import plan_path, save_plan, template_plan
-from build_wheel.tui import BuildWheelApp, load_view, render_activity, render_header, render_task
+from build_wheel.tui import BuildWheelApp, load_view, render_activity, render_header, render_role, render_task, role_rows, task_rows
 
 
-def make_project(root: Path, state=None, events=()) -> None:
-    data = template_plan()
-    data["project"] = {"brief": "demo project", "acceptance": ["checks pass"]}
-    data["tasks"] = [
-        {"id": "build", "role": "qa", "prompt": "build it"},
-        {"id": "review", "role": "git", "prompt": "review it", "depends_on": ["build"]},
-        {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["review"]},
-    ]
-    save_plan(plan_path(root), Plan.from_dict(data))
+def make_project(root: Path, state=None, events=(), plan=True) -> None:
+    if plan:
+        data = template_plan()
+        data["project"] = {"brief": "demo project", "acceptance": ["checks pass"]}
+        data["tasks"] = [
+            {"id": "build", "role": "qa", "prompt": "build it"},
+            {"id": "review", "role": "git", "prompt": "review it", "depends_on": ["build"]},
+            {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["review"]},
+        ]
+        save_plan(plan_path(root), Plan.from_dict(data))
     runtime = root / ".build_wheel"
     if state:
         (runtime / "state.json").write_text(json.dumps(state))
@@ -100,6 +101,44 @@ class ViewTests(unittest.TestCase):
         self.assertIn("collaboration auth", detail)
         self.assertIn("needs        ○ build", detail)
 
+    def test_roles_page_shows_instances_reviews_gates_and_unassigned_work(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            data = template_plan()
+            data["project"] = {"brief": "demo", "acceptance": ["checks pass"]}
+            data["roles"]["analyst"] = {"prompt": "analyse", "instances": 2, "permissions": {"write": ["results"], "contact": ["qa"]}}
+            data["tasks"] = [
+                {"id": "draw", "role": "analyst", "prompt": "draw", "write": ["results/draw"], "review": {"by": "qa"}},
+                {"id": "survey", "prompt": "survey"},
+                {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["draw"], "gate": {"may_rerun_from": ["draw"]}},
+            ]
+            save_plan(plan_path(root), Plan.from_dict(data))
+            make_project(
+                root,
+                state={"status": "running", "run_id": "r1", "completed": [], "started_at": 0},
+                events=[
+                    {"time": 10, "event": "task_started", "role": "analyst", "task": "draw", "instance": 2},
+                    {"time": 20, "event": "review_round", "role": "qa", "task": "draw", "detail": "round 1: revise: clipped"},
+                ],
+                plan=False,
+            )
+            view = load_view(root, now=30)
+        rows = {key: [cell.plain for cell in cells] for key, cells in role_rows(view)}
+        self.assertEqual(rows["role:analyst"], ["●", "analyst", "1/2", "0/1 tasks"])
+        self.assertEqual(rows["role:qa"][0], "●")  # reviewing draw
+        analyst = render_role(view, "analyst").plain
+        self.assertIn("● analyst#2 on draw", analyst)
+        self.assertIn("messages to  qa", analyst)
+        self.assertIn("reviewed by  qa", analyst)
+        qa = render_role(view, "qa").plain
+        self.assertIn("reviews      draw", qa)
+        self.assertIn("may send back check → draw", qa)
+        tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
+        self.assertEqual(tasks["draw"][2:], ["⟲1 20s", "analyst#2"])
+        self.assertEqual(tasks["survey"][3], "—")
+        self.assertIn("⟲ round 1: revise: clipped", render_task(view, "draw").plain)
+        self.assertIn("no role yet", render_task(view, "survey").plain)
+
     def test_loading_a_folder_without_a_plan_creates_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             view = load_view(Path(directory))
@@ -145,6 +184,26 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 with mock.patch.object(app, "exit") as leave:
                     await pilot.press("q")
                 leave.assert_called_once()
+
+    async def test_r_switches_to_the_roles_page_and_a_proposed_rerun_takes_two_presses_to_approve(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, state={"status": "blocked", "run_id": "r1", "completed": ["build"], "proposal": {"gate": "review", "from": "build", "reason": "weak"}})
+            app = BuildWheelApp(root)
+            with mock.patch("build_wheel.tui.decide", return_value="approved the rerun; continued r1") as decide:
+                async with app.run_test(size=(120, 40)) as pilot:
+                    self.assertFalse(app.check_action("resume", ()))  # the run waits for the decision, not a plain continue
+                    self.assertIn("a approves going back", str(app.query_one("#status").render()))
+                    await pilot.press("a")
+                    decide.assert_not_called()
+                    await pilot.press("a")
+                    decide.assert_called_once_with(root, "approve")
+                    await pilot.press("r", "down")
+                    self.assertEqual(app.query_one("#tasks").border_title, "Roles")
+                    self.assertEqual(app.selected, "role:coordinator")
+                    self.assertIn("instance working", str(app.query_one("#detail-body").render()))
+                    await pilot.press("r")
+                    self.assertEqual(app.query_one("#tasks").border_title, "Run order")
 
     async def test_a_crashed_run_offers_continue(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):

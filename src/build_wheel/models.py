@@ -22,6 +22,11 @@ def rooted_path(value: str) -> str:
     return "." if normalized in ("", ".") else normalized.rstrip("/")
 
 
+def covers(parent: str, child: str) -> bool:
+    """Whether permission path `parent` includes project path `child`."""
+    return parent in (".", child) or child.startswith(parent + "/")
+
+
 def string_list(value: Any, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise PlanError(f"{field_name} must be a list of strings")
@@ -53,6 +58,7 @@ class Permissions:
 class Role:
     prompt: str
     permissions: Permissions
+    instances: int = 1  # agent sessions of this role that may work at once, each on its own task
 
     @classmethod
     def from_dict(cls, value: Any) -> "Role":
@@ -60,10 +66,13 @@ class Role:
             raise PlanError("role must contain a prompt string")
         if not value["prompt"].strip():
             raise PlanError("role prompt must not be empty")
-        return cls(prompt=value["prompt"], permissions=Permissions.from_dict(value.get("permissions", {})))
+        instances = value.get("instances", 1)
+        if type(instances) is not int or instances < 1:
+            raise PlanError("role instances must be a whole number of at least 1")
+        return cls(prompt=value["prompt"], permissions=Permissions.from_dict(value.get("permissions", {})), instances=instances)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"prompt": self.prompt, "permissions": self.permissions.to_dict()}
+        return {"prompt": self.prompt, "permissions": self.permissions.to_dict(), **({"instances": self.instances} if self.instances != 1 else {})}
 
 
 @dataclass(frozen=True)
@@ -97,40 +106,121 @@ class Collaboration:
 
 
 @dataclass(frozen=True)
+class Review:
+    """Another role reviews the task's work inside the task, round after round, until it passes."""
+
+    by: str
+    prompt: str = ""  # what to check for this task, on top of the reviewer's role prompt
+
+    @classmethod
+    def from_dict(cls, task_id: str, value: Any) -> "Review":
+        if not isinstance(value, dict) or not isinstance(value.get("by"), str) or not value["by"].strip():
+            raise PlanError(f"task {task_id!r}.review needs a reviewer role in `by`")
+        prompt = value.get("prompt", "")
+        if not isinstance(prompt, str):
+            raise PlanError(f"task {task_id!r}.review.prompt must be a string")
+        return cls(value["by"], prompt)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"by": self.by, **({"prompt": self.prompt} if self.prompt else {})}
+
+
+APPROVALS = ("human", "auto")
+
+
+@dataclass(frozen=True)
+class Gate:
+    """The task may send the work back: rerun one of these upstream tasks and everything after it."""
+
+    may_rerun_from: tuple[str, ...]
+    approve: str = "human"  # human: a person approves each rerun before it takes effect
+
+    @classmethod
+    def from_dict(cls, task_id: str, value: Any) -> "Gate":
+        if not isinstance(value, dict):
+            raise PlanError(f"task {task_id!r}.gate must be an object")
+        targets = string_list(value.get("may_rerun_from", []), f"task {task_id}.gate.may_rerun_from")
+        if not targets:
+            raise PlanError(f"task {task_id!r}.gate.may_rerun_from must name at least one task")
+        approve = value.get("approve", "human")
+        if approve not in APPROVALS:
+            raise PlanError(f"task {task_id!r}.gate.approve must be one of {list(APPROVALS)}")
+        return cls(targets, approve)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"may_rerun_from": list(self.may_rerun_from), "approve": self.approve}
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
-    role: str
+    role: str | None  # None: the coordinator picks the role once the dependencies are done
     prompt: str
     depends_on: tuple[str, ...] = ()
     collaboration_id: str | None = None
+    write: tuple[str, ...] = ()  # narrows the role's write paths for this task, so tasks of one role can run side by side
+    review: Review | None = None
+    gate: Gate | None = None
 
     @classmethod
     def from_dict(cls, value: Any) -> "Task":
         if not isinstance(value, dict):
             raise PlanError("each task must be an object")
         task_id, role, prompt = value.get("id"), value.get("role"), value.get("prompt")
-        if not all(isinstance(item, str) and item.strip() for item in (task_id, role, prompt)):
-            raise PlanError("each task needs non-empty id, role, and prompt strings")
+        if not all(isinstance(item, str) and item.strip() for item in (task_id, prompt)):
+            raise PlanError("each task needs non-empty id and prompt strings")
+        if role is not None and (not isinstance(role, str) or not role.strip()):
+            raise PlanError(f"task {task_id!r}.role must be a non-empty string, or omitted for the coordinator to choose")
         depends_on = string_list(value.get("depends_on", []), f"task {task_id}.depends_on")
         collaboration_id = value.get("collaboration_id")
         if collaboration_id is not None and (not isinstance(collaboration_id, str) or not collaboration_id.strip()):
             raise PlanError(f"task {task_id!r}.collaboration_id must be a string or null")
-        return cls(
-            id=task_id,
-            role=role,
-            prompt=prompt,
-            depends_on=depends_on,
-            collaboration_id=collaboration_id,
-        )
+        write = tuple(rooted_path(item) for item in string_list(value.get("write", []), f"task {task_id}.write"))
+        review = Review.from_dict(task_id, value["review"]) if value.get("review") is not None else None
+        gate = Gate.from_dict(task_id, value["gate"]) if value.get("gate") is not None else None
+        return cls(task_id, role, prompt, depends_on, collaboration_id, write, review, gate)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
-            "role": self.role,
+            **({"role": self.role} if self.role else {}),
             "prompt": self.prompt,
             "depends_on": list(self.depends_on),
             **({"collaboration_id": self.collaboration_id} if self.collaboration_id else {}),
+            **({"write": list(self.write)} if self.write else {}),
+            **({"review": self.review.to_dict()} if self.review else {}),
+            **({"gate": self.gate.to_dict()} if self.gate else {}),
         }
+
+
+def task_problem(task: Task, roles: dict[str, Role], collaborations: dict[str, Collaboration]) -> str | None:
+    """Why `task` can't run with these roles, or None. Shared by plan loading, coordinator-added tasks and assignment."""
+    if task.role is not None and task.role not in roles:
+        return f"task {task.id!r} uses unknown role {task.role!r}"
+    if task.role is not None:
+        outside = [path for path in task.write if not any(covers(own, path) for own in roles[task.role].permissions.write)]
+        if outside:
+            return f"task {task.id!r} writes outside its role {task.role!r}: {outside}"
+    if task.review is not None:
+        if task.review.by not in roles:
+            return f"task {task.id!r} is reviewed by unknown role {task.review.by!r}"
+        if task.review.by == task.role:
+            return f"task {task.id!r} can't be reviewed by its own role {task.role!r}"
+    if task.collaboration_id is not None:
+        collaboration = collaborations.get(task.collaboration_id)
+        if collaboration is None:
+            return f"task {task.id!r} uses unknown collaboration {task.collaboration_id!r}"
+        if task.role is not None and task.role not in collaboration.participants:
+            return f"task {task.id!r} role {task.role!r} is not a participant in collaboration {task.collaboration_id!r}"
+    return None
+
+
+def effective_role(role: Role, task: Task) -> Role:
+    """The role as this task runs it: a task's own write paths replace the role's, and stay readable."""
+    if not task.write:
+        return role
+    permissions = Permissions(tuple(dict.fromkeys((*role.permissions.read, *task.write))), task.write, role.permissions.contact)
+    return Role(role.prompt, permissions, role.instances)
 
 
 def run_order(tasks: Iterable[Task]) -> list[Task]:
@@ -237,22 +327,22 @@ class Plan:
             raise PlanError("task ids must be unique")
         task_set = set(task_ids)
         for task in tasks:
-            if task.role not in roles:
-                raise PlanError(f"task {task.id!r} uses unknown role {task.role!r}")
+            problem = task_problem(task, roles, collaborations)
+            if problem:
+                raise PlanError(problem)
             unknown = set(task.depends_on) - task_set
             if unknown:
                 raise PlanError(f"task {task.id!r} depends on unknown tasks: {sorted(unknown)}")
-            if task.collaboration_id is not None:
-                collaboration = collaborations.get(task.collaboration_id)
-                if collaboration is None:
-                    raise PlanError(f"task {task.id!r} uses unknown collaboration {task.collaboration_id!r}")
-                if task.role not in collaboration.participants:
-                    raise PlanError(
-                        f"task {task.id!r} role {task.role!r} is not a participant in collaboration {task.collaboration_id!r}"
-                    )
+        if any(task.role is None for task in tasks) and "coordinator" not in roles:
+            raise PlanError("tasks without a role need a coordinator role to assign them")
         runnable = {task.id for task in run_order(tasks)}
         if len(runnable) != len(tasks):
             raise PlanError(f"task dependencies form a cycle; these can never run: {sorted(task_set - runnable)}")
+        before = ancestors(tasks)
+        for task in tasks:
+            outside = [target for target in (task.gate.may_rerun_from if task.gate else ()) if target not in before[task.id]]
+            if outside:
+                raise PlanError(f"task {task.id!r} may only rerun tasks it depends on, directly or not: {outside}")
         return cls(
             brief=brief,
             acceptance=acceptance,

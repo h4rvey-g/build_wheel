@@ -40,21 +40,45 @@ Every role has exactly this shape:
 
 Use project-root-relative paths. `write` implies `read`. Contact edges are
 directed and default-deny. Preset roles use the same shape as project roles.
+A role may add `"instances": N` (default 1) when several of its tasks should
+run at once, each in its own agent session.
 
 The fixed roles are coordinator, recovery, git, and qa, and they use the
 ordinary role shape. Two have runtime behavior: the coordinator is the only role
-that can add tasks (for existing roles), and recovery runs when a task fails to
+that can add tasks (for existing roles) and picks the role of tasks that have
+none, and recovery runs when a task fails to
 choose between retrying it and stopping the run. A task that fails three times
 stops the run: no new tasks start, and the running ones finish. git and qa are presets without special behavior. The coordinator
 may read project source and run metadata and may write only `.build_wheel/`
 plus explicitly listed project documents.
 
 Tasks whose dependencies are done run in parallel, up to `runtime.parallel`.
-Tasks of one role take turns, since a role is one agent session, and so do
-tasks of roles whose write paths overlap. A role reads its inbox only when one
-of its tasks starts, so a message is sure to be read only by a task that
-depends on the sender's task. Write every ordering the plan relies on as a
-dependency.
+A role runs at most `instances` tasks at once, and tasks that write a common
+path take turns. A role reads its inbox only when one of its tasks starts, so
+a message is sure to be read only by a task that depends on the sender's task.
+Write every ordering the plan relies on as a dependency.
+
+## Task options
+
+A task needs `id` and `prompt`; these fields are optional:
+
+- `role`: omit it to let the coordinator pick the role when the task's
+  dependencies are done. Prefer naming the role, so `check` can verify
+  permissions; omit it only when the right role depends on earlier results.
+- `write`: paths inside the role's `write` that this task alone writes. Give
+  each task of a multi-instance role its own paths (for example
+  `results/<task-id>`), or they take turns.
+- `review: {"by": "<role>", "prompt": "<what to check>"}`: the reviewer checks
+  the work inside the task, and the worker revises until the reviewer passes
+  it. Do not unroll review rounds into separate tasks or cap the number of
+  rounds; put what the reviewer must check in its role prompt or `review.prompt`.
+- `gate: {"may_rerun_from": ["<upstream task>"], "approve": "human" | "auto"}`:
+  the task may send the work back to one of those upstream tasks, which reruns
+  it and everything after it as a new iteration. Use a gate where a verdict can
+  invalidate earlier work, such as a novelty or validity check. Keep `human`
+  (the default) wherever a rerun could bias results, for example once an
+  analysis plan is locked or results are seen; `auto` suits checks made before
+  that point.
 
 Keep one role as the owner of each atomic task. When several roles must
 collaborate on one logical feature, add a `collaborations` entry and put the
@@ -127,7 +151,8 @@ build-wheel tui .
 ```
 
 The other lifecycle commands are `start` (also continues a stopped, failed,
-blocked, or crashed run), `status`, and `stop`. Activity logs contain progress and
+blocked, or crashed run), `status`, `stop`, and `approve` or `reject` for a
+rerun a gate proposed. Activity logs contain progress and
 decisions, not raw conversations.
 
 ## Completion
