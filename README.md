@@ -9,7 +9,13 @@ Install the CLI directly from the public repository with `uv`:
 
 ```bash
 uv tool install git+https://github.com/h4rvey-g/build_wheel.git
+build-wheel install-skills
 ```
+
+`build-wheel install-skills` installs this repository's `build_wheel` skill and
+only the LangGraph-specific skills from LangChain's skills repository into
+`~/.agents/skills`. Use `--target-dir PATH` for another skill directory or
+`--force` to replace existing copies.
 
 For local development, create the project environment with:
 

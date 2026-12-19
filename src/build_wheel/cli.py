@@ -13,6 +13,7 @@ from .graph import RunEngine
 from .models import PlanError
 from .plan import load_plan, plan_path, template_plan
 from .runner import SubprocessRunner
+from .skills import default_skill_dir, install_skills
 
 
 def project_path(value: str) -> Path:
@@ -106,6 +107,17 @@ def cmd_tui(root: Path) -> int:
     return 0
 
 
+def cmd_install_skills(target_dir: str | None, force: bool) -> int:
+    try:
+        paths = install_skills(Path(target_dir).expanduser() if target_dir else default_skill_dir(), force=force)
+    except (FileExistsError, OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    for path in paths:
+        print(path)
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="build-wheel")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -122,12 +134,18 @@ def parser() -> argparse.ArgumentParser:
         command = sub.add_parser(name)
         command.add_argument("project", nargs="?", default=".")
         command.set_defaults(function=function)
+    install = sub.add_parser("install-skills")
+    install.add_argument("--target-dir")
+    install.add_argument("--force", action="store_true")
+    install.set_defaults(function=cmd_install_skills)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
+        if args.command == "install-skills":
+            return args.function(args.target_dir, args.force)
         return args.function(project_path(args.project))
     except KeyboardInterrupt:
         return 130
