@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+
+class PlanError(ValueError):
+    """Raised when a build_wheel plan is invalid."""
+
+
+def rooted_path(value: str) -> str:
+    """Normalize a project-relative path and reject paths that escape it."""
+    if not isinstance(value, str) or not value:
+        raise PlanError("permission paths must be non-empty strings")
+    if "\\" in value or value.startswith("~") or value.startswith("/"):
+        raise PlanError(f"permission path must be project-relative: {value!r}")
+    if ".." in value.split("/"):
+        raise PlanError(f"permission path escapes the project: {value!r}")
+    normalized = str(PurePosixPath(value))
+    return "." if normalized in ("", ".") else normalized.rstrip("/")
+
+
+def string_list(value: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise PlanError(f"{field_name} must be a list of strings")
+    return tuple(value)
+
+
+@dataclass(frozen=True)
+class Permissions:
+    read: tuple[str, ...] = ()
+    write: tuple[str, ...] = ()
+    contact: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "Permissions":
+        if not isinstance(value, dict):
+            raise PlanError("permissions must be an object")
+        read = tuple(rooted_path(item) for item in string_list(value.get("read", []), "read"))
+        write = tuple(rooted_path(item) for item in string_list(value.get("write", []), "write"))
+        contact = string_list(value.get("contact", []), "contact")
+        # A writer must be able to inspect the files it edits.
+        effective_read = tuple(dict.fromkeys((*read, *write)))
+        return cls(read=effective_read, write=write, contact=contact)
+
+    def to_dict(self) -> dict[str, list[str]]:
+        return {"read": list(self.read), "write": list(self.write), "contact": list(self.contact)}
+
+
+@dataclass(frozen=True)
+class Role:
+    prompt: str
+    permissions: Permissions
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "Role":
+        if not isinstance(value, dict) or not isinstance(value.get("prompt"), str):
+            raise PlanError("role must contain a prompt string")
+        if not value["prompt"].strip():
+            raise PlanError("role prompt must not be empty")
+        return cls(prompt=value["prompt"], permissions=Permissions.from_dict(value.get("permissions", {})))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"prompt": self.prompt, "permissions": self.permissions.to_dict()}
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    role: str
+    prompt: str
+    depends_on: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "Task":
+        if not isinstance(value, dict):
+            raise PlanError("each task must be an object")
+        task_id, role, prompt = value.get("id"), value.get("role"), value.get("prompt")
+        if not all(isinstance(item, str) and item.strip() for item in (task_id, role, prompt)):
+            raise PlanError("each task needs non-empty id, role, and prompt strings")
+        depends_on = string_list(value.get("depends_on", []), f"task {task_id}.depends_on")
+        return cls(id=task_id, role=role, prompt=prompt, depends_on=depends_on)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "role": self.role, "prompt": self.prompt, "depends_on": list(self.depends_on)}
+
+
+@dataclass(frozen=True)
+class Plan:
+    brief: str
+    acceptance: tuple[str, ...]
+    default_cli: str
+    default_model: str | None
+    role_runtime: dict[str, dict[str, str | None]]
+    roles: dict[str, Role]
+    tasks: tuple[Task, ...]
+    version: int = 1
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "Plan":
+        if not isinstance(value, dict):
+            raise PlanError("plan must be an object")
+        if value.get("version", 1) != 1:
+            raise PlanError("unsupported plan version")
+        project, runtime = value.get("project", {}), value.get("runtime", {})
+        if not isinstance(project, dict) or not isinstance(runtime, dict):
+            raise PlanError("project and runtime must be objects")
+        brief = project.get("brief", "")
+        if not isinstance(brief, str) or not brief.strip():
+            raise PlanError("project.brief must be a non-empty string")
+        acceptance = string_list(project.get("acceptance", []), "project.acceptance")
+        if not acceptance:
+            raise PlanError("project.acceptance must contain at least one check")
+        default_cli = runtime.get("cli", "pi")
+        if not isinstance(default_cli, str) or not default_cli.strip():
+            raise PlanError("runtime.cli must be a non-empty string")
+        default_model = runtime.get("model")
+        if default_model is not None and not isinstance(default_model, str):
+            raise PlanError("runtime.model must be a string or null")
+        raw_overrides = runtime.get("overrides", {})
+        if not isinstance(raw_overrides, dict):
+            raise PlanError("runtime.overrides must be an object")
+        role_runtime: dict[str, dict[str, str | None]] = {}
+        for role_name, override in raw_overrides.items():
+            if not isinstance(role_name, str) or not isinstance(override, dict):
+                raise PlanError("runtime.overrides must map role names to objects")
+            if any(key not in {"cli", "model"} for key in override):
+                raise PlanError(f"unsupported runtime override for role {role_name!r}")
+            if any(value is not None and not isinstance(value, str) for value in override.values()):
+                raise PlanError(f"runtime override for role {role_name!r} must contain strings or null")
+            role_runtime[role_name] = {key: value for key, value in override.items()}
+        raw_roles = value.get("roles")
+        if not isinstance(raw_roles, dict) or not raw_roles:
+            raise PlanError("roles must be a non-empty object")
+        roles = {name: Role.from_dict(role) for name, role in raw_roles.items()}
+        if any(not isinstance(name, str) or not name.strip() for name in roles):
+            raise PlanError("role names must be non-empty strings")
+        unknown_overrides = set(role_runtime) - set(roles)
+        if unknown_overrides:
+            raise PlanError(f"runtime overrides use unknown roles: {sorted(unknown_overrides)}")
+        for name, role in roles.items():
+            unknown = set(role.permissions.contact) - set(roles)
+            if unknown:
+                raise PlanError(f"role {name!r} contacts unknown roles: {sorted(unknown)}")
+        raw_tasks = value.get("tasks", [])
+        if not isinstance(raw_tasks, list):
+            raise PlanError("tasks must be a list")
+        tasks = tuple(Task.from_dict(task) for task in raw_tasks)
+        task_ids = [task.id for task in tasks]
+        if len(set(task_ids)) != len(task_ids):
+            raise PlanError("task ids must be unique")
+        task_set = set(task_ids)
+        for task in tasks:
+            if task.role not in roles:
+                raise PlanError(f"task {task.id!r} uses unknown role {task.role!r}")
+            unknown = set(task.depends_on) - task_set
+            if unknown:
+                raise PlanError(f"task {task.id!r} depends on unknown tasks: {sorted(unknown)}")
+        return cls(
+            brief=brief,
+            acceptance=acceptance,
+            default_cli=default_cli,
+            default_model=default_model,
+            role_runtime=role_runtime,
+            roles=roles,
+            tasks=tasks,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "project": {"brief": self.brief, "acceptance": list(self.acceptance)},
+            "runtime": {
+                "cli": self.default_cli,
+                "model": self.default_model,
+                "overrides": self.role_runtime,
+            },
+            "roles": {name: role.to_dict() for name, role in self.roles.items()},
+            "tasks": [task.to_dict() for task in self.tasks],
+        }

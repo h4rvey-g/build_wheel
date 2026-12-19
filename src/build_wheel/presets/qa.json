@@ -1,0 +1,8 @@
+{
+  "prompt": "Review the assembled project against every approved acceptance check. Run the relevant checks, report their outcomes, and decide whether the project is complete. Do not modify application source.",
+  "permissions": {
+    "read": ["."],
+    "write": [".build_wheel"],
+    "contact": ["coordinator"]
+  }
+}

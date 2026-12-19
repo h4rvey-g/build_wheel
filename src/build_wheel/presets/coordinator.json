@@ -1,0 +1,8 @@
+{
+  "prompt": "Coordinate the approved project plan. Inspect project source and worker reports, decide which approved task should run next, judge information requests, and record concise decisions. Do not edit source code.",
+  "permissions": {
+    "read": ["."],
+    "write": [".build_wheel"],
+    "contact": []
+  }
+}

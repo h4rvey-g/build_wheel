@@ -1,0 +1,56 @@
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from build_wheel.models import Permissions, Role, Task
+from build_wheel.runner import AgentRequest, AgentResult, SubprocessRunner, parse_messages, seatbelt_profile, srt_settings
+
+
+class RunnerTests(unittest.TestCase):
+    def test_srt_policy_denies_home_and_allows_role_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = Role("work", Permissions.from_dict({"read": ["contracts"], "write": ["src"], "contact": []}))
+            policy = srt_settings(root, role, system_read=(Path.home() / ".build_wheel" / "session",))
+            self.assertIn(str(Path.home().resolve()), policy["filesystem"]["denyRead"])
+            self.assertIn(str((root / "contracts").resolve()), policy["filesystem"]["allowRead"])
+            self.assertIn(str((root / "src").resolve()), policy["filesystem"]["allowWrite"])
+
+    def test_unrestricted_mac_profile_allows_network_and_denies_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = Role("test", Permissions.from_dict({"read": ["contracts"], "write": ["src"], "contact": []}))
+            profile = seatbelt_profile(root, role)
+            self.assertIn("(allow network*)", profile)
+            self.assertIn(f'(deny file-read* (subpath "{Path.home()}"))', profile)
+            self.assertIn("(deny file-write*)", profile)
+
+    @unittest.skipUnless(shutil.which("sandbox-exec"), "macOS Seatbelt is not available")
+    def test_subprocess_runner_uses_seatbelt_and_routes_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "fake-agent"
+            script.write_text('#!/bin/sh\nprintf \'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"ready"}\\n\'\n')
+            script.chmod(0o755)
+            role = Role("worker", Permissions.from_dict({"read": ["."], "write": ["."], "contact": ["coordinator"]}))
+            task = Task("task", "worker", "work")
+            request = AgentRequest("worker", task, "work", "run-worker", cli=str(script))
+            result = SubprocessRunner(str(script), "run", sandbox="seatbelt").run(request, role, root, root / ".build_wheel")
+            self.assertTrue(result.ok, result.error)
+            self.assertEqual([(item.recipient, item.body) for item in result.messages], [("coordinator", "ready")])
+
+    def test_messages_reject_unlisted_recipients(self):
+        output = '\n'.join(
+            [
+                'BUILD_WHEEL_MESSAGE {"to":"backend","body":"allowed"}',
+                'BUILD_WHEEL_MESSAGE {"to":"secret","body":"blocked"}',
+            ]
+        )
+        messages = parse_messages(output, "frontend", ("backend",))
+        self.assertEqual([(item.recipient, item.body) for item in messages], [("backend", "allowed")])
+
+
+if __name__ == "__main__":
+    unittest.main()

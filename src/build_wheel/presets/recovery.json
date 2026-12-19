@@ -1,0 +1,8 @@
+{
+  "prompt": "Recover a failing worker. Inspect the structured failure report, choose continue or a preapproved model change, and return a concise recovery decision. Do not edit project source.",
+  "permissions": {
+    "read": [".build_wheel"],
+    "write": [".build_wheel"],
+    "contact": []
+  }
+}

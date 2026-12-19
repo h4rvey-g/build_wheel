@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from .activity import RunStore
+from .graph import RunEngine
+from .models import PlanError
+from .plan import load_plan, plan_path, template_plan
+from .runner import SubprocessRunner
+
+
+def project_path(value: str) -> Path:
+    return Path(value).expanduser().resolve()
+
+
+def cmd_init(root: Path) -> int:
+    target = plan_path(root)
+    if target.exists():
+        print(f"plan already exists: {target}", file=sys.stderr)
+        return 2
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(template_plan(), indent=2) + "\n")
+    RunStore(root).save({"status": "draft", "completed": [], "pending": [], "run_id": None})
+    print(target)
+    return 0
+
+
+def cmd_prepare(root: Path) -> int:
+    try:
+        plan = load_plan(plan_path(root))
+    except PlanError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    store = RunStore(root)
+    state = store.load()
+    state.update({"status": "prepared", "plan_version": plan.version, "prepared_at": time.time()})
+    store.save(state)
+    print(f"ready: {root}")
+    return 0
+
+
+def _launch(root: Path, resume: bool = False) -> int:
+    try:
+        plan = load_plan(plan_path(root))
+    except PlanError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    store = RunStore(root)
+    state = store.load()
+    if state.get("status") == "running":
+        print("run already active", file=sys.stderr)
+        return 2
+    allowed = {"stopped", "failed", "blocked"} if resume else {"prepared"}
+    if state.get("status") not in allowed:
+        print(f"cannot {'resume' if resume else 'start'} from state {state.get('status')!r}", file=sys.stderr)
+        return 2
+    run_id = state.get("run_id") or uuid.uuid4().hex[:12]
+    state.update({"status": "running", "run_id": run_id, "started_at": time.time()})
+    store.save(state)
+    store.clear_stop()
+    command = [sys.executable, "-m", "build_wheel.cli", "_run", str(root)]
+    process = subprocess.Popen(command, cwd=root, start_new_session=True)
+    (root / ".build_wheel" / "pid").write_text(str(process.pid) + "\n")
+    print(f"started {run_id} (pid {process.pid})")
+    return 0
+
+
+def cmd_run(root: Path) -> int:
+    try:
+        plan = load_plan(plan_path(root))
+    except PlanError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    state = RunStore(root).load()
+    run_id = state.get("run_id") or uuid.uuid4().hex[:12]
+    runner = SubprocessRunner(plan.default_cli, run_id)
+    result = RunEngine(root, plan, runner, run_id).run()
+    return 0 if result.get("status") == "completed" else 1
+
+
+def cmd_status(root: Path) -> int:
+    print(json.dumps(RunStore(root).load(), indent=2))
+    return 0
+
+
+def cmd_stop(root: Path) -> int:
+    RunStore(root).request_stop()
+    print("stop requested")
+    return 0
+
+
+def cmd_resume(root: Path) -> int:
+    return _launch(root, resume=True)
+
+
+def cmd_tui(root: Path) -> int:
+    from .tui import run_tui
+
+    run_tui(root)
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="build-wheel")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, function in (
+        ("init", cmd_init),
+        ("prepare", cmd_prepare),
+        ("start", _launch),
+        ("resume", cmd_resume),
+        ("status", cmd_status),
+        ("stop", cmd_stop),
+        ("tui", cmd_tui),
+        ("_run", cmd_run),
+    ):
+        command = sub.add_parser(name)
+        command.add_argument("project", nargs="?", default=".")
+        command.set_defaults(function=function)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return args.function(project_path(args.project))
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

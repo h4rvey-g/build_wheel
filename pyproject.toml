@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "build-wheel"
+version = "0.1.0"
+description = "Permissioned LangGraph orchestration for autonomous coding-agent teams"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["langgraph>=0.2"]
+
+[project.scripts]
+build-wheel = "build_wheel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+build_wheel = ["presets/*.json"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
