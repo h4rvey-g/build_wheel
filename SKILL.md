@@ -39,28 +39,41 @@ Every role has exactly this shape:
 Use project-root-relative paths. `write` implies `read`. Contact edges are
 directed and default-deny. Preset roles use the same shape as project roles.
 
-The fixed roles are coordinator, recovery, git, and qa. They are ordinary role
-definitions, not special prompt formats. The coordinator may read project
-source and run metadata and may write only `.build_wheel/` plus explicitly
-listed project documents. Temporary judge-approved file access is task-scoped.
+The fixed roles are coordinator, recovery, git, and qa, and they use the
+ordinary role shape. Two have runtime behavior: the coordinator is the only role
+that can add tasks (for existing roles), and recovery runs when a task fails to
+choose between retrying it and stopping the run. A task that fails three times
+stops the run. git and qa are presets without special behavior. The coordinator
+may read project source and run metadata and may write only `.build_wheel/`
+plus explicitly listed project documents.
+
+Tasks run one at a time in dependency order, and a role reads its inbox only
+when one of its tasks starts. Give a role tasks after the points where other
+roles need to reach it.
 
 ## After approval
 
-Write the approved combined plan to `.build_wheel/plan.json`, then prepare the
-runtime without starting it:
+Write the approved combined plan to `.build_wheel/plan.json`, then check it
+without starting anything:
 
 ```bash
-build-wheel prepare .
+build-wheel check .
 ```
 
-Tell the user to start the detached run explicitly:
+Fix every `error:` line and rerun. Review `warning:` lines with the user,
+especially contact edges that can never deliver: a role reads its inbox only
+when its next task starts, so a message to a role with no later task is never
+read.
+
+Tell the user to review and start the run themselves:
 
 ```bash
-build-wheel start .
+build-wheel tui .
 ```
 
-The available lifecycle commands are `start`, `tui`, `status`, `resume`, and
-`stop`. Activity logs contain progress and decisions, not raw conversations.
+The other lifecycle commands are `start` (also continues a stopped, failed, or
+crashed run), `status`, and `stop`. Activity logs contain progress and
+decisions, not raw conversations.
 
 ## Completion
 

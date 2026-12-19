@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -10,9 +11,10 @@ from typing import Any
 class ActivityLog:
     def __init__(self, path: Path):
         self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def emit(self, event: str, *, role: str | None = None, task: str | None = None, detail: str = "") -> None:
+    def emit(
+        self, event: str, *, role: str | None = None, task: str | None = None, detail: str = "", to: str | None = None
+    ) -> None:
         record = {
             "time": time.time(),
             "event": event,
@@ -20,13 +22,11 @@ class ActivityLog:
             "task": task,
             "detail": detail[:500],
         }
+        if to:
+            record["to"] = to
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as stream:
             stream.write(json.dumps(record, separators=(",", ":")) + "\n")
-
-    def tail(self, limit: int = 30) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        return [json.loads(line) for line in self.path.read_text().splitlines()[-limit:] if line.strip()]
 
 
 def atomic_json_write(path: Path, value: Any) -> None:
@@ -41,11 +41,12 @@ class RunStore:
         self.root = root
         self.state_path = root / ".build_wheel" / "state.json"
         self.stop_path = root / ".build_wheel" / "stop.request"
+        self.pid_path = root / ".build_wheel" / "pid"
         self.activity = ActivityLog(root / ".build_wheel" / "activity.jsonl")
 
     def load(self) -> dict[str, Any]:
         if not self.state_path.exists():
-            return {"status": "draft", "tasks": {}, "completed": [], "pending": [], "messages": []}
+            return {"status": "draft", "completed": [], "pending": []}
         return json.loads(self.state_path.read_text())
 
     def save(self, state: dict[str, Any]) -> None:
@@ -60,3 +61,15 @@ class RunStore:
 
     def clear_stop(self) -> None:
         self.stop_path.unlink(missing_ok=True)
+
+    def runner_alive(self) -> bool:
+        """Whether the runner recorded in the pid file is still running this project.
+
+        Matching the command line, not just the pid, keeps a recycled pid or a zombie from reading as alive.
+        """
+        try:
+            pid = int(self.pid_path.read_text())
+            command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        except (OSError, ValueError):
+            return False
+        return command.strip().endswith(f"build_wheel.cli _run {self.root}")

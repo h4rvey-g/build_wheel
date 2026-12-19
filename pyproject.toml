@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Permissioned LangGraph orchestration for autonomous coding-agent teams"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["langgraph>=0.2"]
+dependencies = ["langgraph>=0.2", "textual>=0.50"]
 
 [project.scripts]
 build-wheel = "build_wheel.cli:main"

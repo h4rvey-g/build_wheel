@@ -1,41 +1,517 @@
+"""One screen to review a plan, start the run, and watch it: run order | details | activity."""
+
 from __future__ import annotations
 
-import curses
+import json
+import os
+import shlex
+import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import DataTable, Footer, Static
 
 from .activity import RunStore
+from .cli import LaunchError, launch
+from .models import Plan, PlanError, Task, run_order
+from .plan import check_plan, load_plan, plan_path
+
+TASK_STYLE = {"done": ("✓", "green"), "running": ("●", "yellow"), "failed": ("✗", "red"), "queued": ("○", "grey50")}
+RUN_STYLE = {"not started": "black on cyan", "running": "black on yellow", "completed": "black on green", "stopped": "black on dark_orange"}
+EVENTS = {
+    "run_started": ("▷", "", "run started"),
+    "task_started": ("▶", "yellow", "{role} started {task}"),
+    "task_completed": ("✓", "green", "{role} finished {task}"),
+    "task_failed": ("✗", "red", "{role} failed {task}: {detail}"),
+    "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
+    "recovery_retry": ("↻", "magenta", "recovery retries {task}"),
+    "recovery_stopped": ("■", "red", "recovery stopped the run at {task}"),
+    "recovery_failed": ("✗", "red", "recovery failed on {task}: {detail}"),
+    "deadlock": ("⊘", "red", "blocked: {detail}"),
+    "run_finished": ("■", "", "run finished: {detail}"),
+}
+CONFIRM_SECONDS = 3
+ACTIVITY_LINES = 200
 
 
-def _draw(screen: curses.window, root: Path) -> None:
-    screen.erase()
+@dataclass
+class TaskView:
+    task: Task
+    status: str  # done | running | failed | queued
+    starts: list[float] = field(default_factory=list)
+    ended: float | None = None
+    error: str = ""
+    dynamic: bool = False
+
+
+@dataclass
+class RunView:
+    root: Path
+    now: float
+    status: str  # not started | running | runner exited | completed | stopped | failed | blocked
+    plan: Plan | None = None
+    error: str = ""
+    tasks: list[TaskView] = field(default_factory=list)  # in run order
+    events: list[dict[str, Any]] = field(default_factory=list)
+    findings: list[tuple[str, str]] = field(default_factory=list)
+    started_at: float | None = None
+    stop_requested: bool = False
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return default  # missing, or caught mid-write by an older runner
+
+
+def load_view(root: Path, now: float | None = None) -> RunView:
+    """Everything the screen shows, derived from the files a run writes. Never writes."""
     store = RunStore(root)
-    state = store.load()
-    screen.addstr(0, 0, f"build_wheel  status={state.get('status', 'draft')}  q=quit")
-    for index, record in enumerate(store.activity.tail(25), start=2):
-        detail = record.get("detail", "")
-        line = f"{time.strftime('%H:%M:%S', time.localtime(record.get('time', 0)))} {record.get('event')}"
-        if record.get("role"):
-            line += f" role={record['role']}"
-        if record.get("task"):
-            line += f" task={record['task']}"
-        if detail:
-            line += f" {detail}"
-        screen.addnstr(index, 0, line, max(1, curses.COLS - 1))
-    screen.refresh()
+    state = _read_json(store.state_path, {})
+    events = []
+    try:
+        lines = store.activity.path.read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass  # a line still being appended
+    for event in events:
+        if event.get("event") == "message_sent":
+            legacy = not event.get("to")  # older runs logged "to <role>" without the body
+            event["recipient"] = (event.get("detail") or "").removeprefix("to ") if legacy else event["to"]
+            event["body"] = "" if legacy else event.get("detail", "")
+    status = state.get("status", "draft")
+    status = {"draft": "not started", "prepared": "not started"}.get(status, status)
+    if status == "running" and not store.runner_alive():
+        status = "runner exited"
+    view = RunView(root, now or time.time(), status, events=events, started_at=state.get("started_at"))
+    view.stop_requested = store.stop_requested()
+    try:
+        view.plan = load_plan(plan_path(root))
+    except PlanError as exc:
+        view.error = str(exc)
+        return view
+    view.findings = check_plan(view.plan, root)
+    static_ids = {task.id for task in view.plan.tasks}
+    tasks = list(view.plan.tasks)
+    for raw in state.get("dynamic_tasks", []):
+        try:
+            task = Task.from_dict(raw)
+        except PlanError:
+            continue
+        if task.id not in static_ids:
+            tasks.append(task)
+    ordered = run_order(tasks)
+    ordered += [task for task in tasks if task not in ordered]  # tasks that can never run go last
+    lifecycle: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        if event.get("event") in ("task_started", "task_completed", "task_failed"):
+            lifecycle.setdefault(event.get("task"), []).append(event)
+    completed = set(state.get("completed", []))
+    for task in ordered:
+        mine = lifecycle.get(task.id, [])
+        last = mine[-1]["event"] if mine else ""
+        if task.id in completed:
+            task_status = "done"
+        elif last == "task_started" and view.status == "running":
+            task_status = "running"
+        elif last == "task_failed":
+            task_status = "failed"
+        else:
+            task_status = "queued"
+        view.tasks.append(
+            TaskView(
+                task,
+                task_status,
+                starts=[event["time"] for event in mine if event["event"] == "task_started"],
+                ended=mine[-1]["time"] if last in ("task_completed", "task_failed") else None,
+                error=next((event.get("detail", "") for event in reversed(mine) if event["event"] == "task_failed"), ""),
+                dynamic=task.id not in static_ids,
+            )
+        )
+    return view
+
+
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m" if minutes >= 10 else f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _task_time(view: RunView, item: TaskView) -> float | None:
+    if not item.starts or item.status == "queued":
+        return None
+    return (item.ended or view.now) - item.starts[-1]
+
+
+def _running(view: RunView) -> TaskView | None:
+    return next((item for item in view.tasks if item.status == "running"), None)
+
+
+def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, after: int = -1) -> str | None:
+    """Where a message to `recipient` is read: inboxes are only read when the recipient's next task starts."""
+    if recipient == "recovery":
+        return "the next failure"
+    for position, item in enumerate(view.tasks):
+        if item.task.role != recipient or position <= after:
+            continue
+        if sent_at is None or item.status in ("queued", "failed") or any(start >= sent_at for start in item.starts):
+            return f"#{position + 1} {item.task.id}"
+    return None
+
+
+def render_header(view: RunView) -> Text:
+    text = Text()
+    text.append(f" {view.status.upper()} ", RUN_STYLE.get(view.status, "white on red"))
+    if view.plan is None:
+        text.append(f"  {view.error}", "red")
+        return text
+    done = sum(item.status == "done" for item in view.tasks)
+    total = len(view.tasks)
+    if view.status == "not started":
+        model = view.plan.default_model or "default model"
+        text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model}")
+    else:
+        filled = round(16 * done / total) if total else 16
+        text.append("  " + "█" * filled, "green")
+        text.append("░" * (16 - filled), "grey35")
+        text.append(f" {done}/{total}", "bold")
+        running = _running(view)
+        if running:
+            text.append(f"   ● {running.task.id} · {running.task.role} · {_duration(view.now - running.starts[-1])}", "yellow")
+        finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
+        failure = next((event for event in reversed(view.events) if event.get("event") == "task_failed"), {})
+        reason = {
+            "running": ("stopping after this task" if view.stop_requested else "", "bold dark_orange"),
+            "completed": (f"finished in {_duration(finished['time'] - view.started_at)}" if finished and view.started_at else "", "green"),
+            "failed": (f"{failure.get('task', '')}: {failure.get('detail', '')}", "red"),
+            "blocked": ("no remaining task has its dependencies done", "red"),
+            "stopped": ("stopped on request · s to continue", "dark_orange"),
+            "runner exited": ("the runner process is gone (see .build_wheel/runner.log) · s to continue", "bold red"),
+        }.get(view.status, ("", ""))
+        if reason[0]:
+            text.append(f"   {reason[0]}", reason[1])
+        if view.status == "running" and view.started_at:
+            text.append(f"   elapsed {_duration(view.now - view.started_at)}", "dim")
+    errors = sum(level == "error" for level, _ in view.findings)
+    warnings = len(view.findings) - errors
+    if errors:
+        text.append(f"   ✗ {errors} plan error{'s' * (errors != 1)}", "red")
+    elif warnings and view.status == "not started":
+        text.append(f"   ⚠ {warnings} plan warning{'s' * (warnings != 1)}", "yellow")
+    text.append(f"   {view.root.name}", "dim")
+    return text
+
+
+def task_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
+    """Rows of (mark, task, time, role), led by the project row."""
+    levels = {level for level, _ in view.findings}
+    mark = ("✗", "red") if "error" in levels or view.plan is None else ("⚠", "yellow") if levels else ("◆", "cyan")
+    rows = [("project", (Text(*mark), Text("project", "bold cyan"), Text(""), Text("plan check · brief", "dim")))]
+    for item in view.tasks:
+        symbol, color = TASK_STYLE[item.status]
+        elapsed = Text(_duration(_task_time(view, item)), color if item.status == "running" else "", justify="right")
+        if len(item.starts) > 1:
+            elapsed = Text(f"↻{len(item.starts) - 1} ", "magenta", justify="right") + elapsed
+        rows.append((item.task.id, (Text(symbol, color), Text(item.task.id), elapsed, Text(item.task.role, "dim"))))
+    return rows
+
+
+def render_project(view: RunView) -> Text:
+    text = Text()
+    if view.plan is None:
+        if not plan_path(view.root).exists():
+            text.append("No plan yet\n", "bold")
+            text.append("Ask your coding agent to use the build-wheel skill to write .build_wheel/plan.json, or run build-wheel init.")
+        else:
+            text.append("The plan is invalid\n", "bold red")
+            text.append(f"{view.error}\n\nPress e to edit .build_wheel/plan.json.")
+        return text
+    text.append("Plan check\n", "bold")
+    for level, message in view.findings:
+        text.append("✗ " if level == "error" else "⚠ ", "red" if level == "error" else "yellow")
+        text.append(message + "\n")
+    if not view.findings:
+        text.append("✓ no problems found\n", "green")
+    text.append(f"\nAcceptance ({len(view.plan.acceptance)})\n", "bold")
+    for number, check in enumerate(view.plan.acceptance, 1):
+        text.append(f"{number:>2}. ", "dim")
+        text.append(check + "\n")
+    text.append("\nBrief\n", "bold")
+    text.append(view.plan.brief)
+    return text
+
+
+def render_task(view: RunView, task_id: str) -> Text:
+    position, item = next((index, item) for index, item in enumerate(view.tasks) if item.task.id == task_id)
+    plan = view.plan
+    role = plan.roles[item.task.role]
+    runtime = plan.role_runtime.get(item.task.role, {})
+    symbol, color = TASK_STYLE[item.status]
+    text = Text()
+    text.append(f"{item.task.id}  ", "bold")
+    text.append(f"{symbol} {item.status}", color)
+    elapsed = _task_time(view, item)
+    if elapsed is not None:
+        text.append(f" {_duration(elapsed)}", color)
+    if len(item.starts) > 1:
+        text.append(f"  attempt {len(item.starts)}", "magenta")
+    model = runtime.get("model") or plan.default_model or "default model"
+    text.append(f"\n{item.task.role} · {runtime.get('cli') or plan.default_cli} · {model}", "dim")
+    if item.dynamic:
+        text.append(" · added by the coordinator", "cyan")
+    statuses = {other.task.id: other.status for other in view.tasks}
+    text.append("\n\nneeds        ")
+    for dependency in item.task.depends_on:
+        dependency_symbol, dependency_color = TASK_STYLE[statuses.get(dependency, "queued")]
+        text.append(f"{dependency_symbol} {dependency}  ", dependency_color)
+    if not item.task.depends_on:
+        text.append("nothing, can run first", "dim")
+    writes = role.permissions.write
+    reads = [path for path in role.permissions.read if path not in writes]
+    text.append("\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
+    text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
+    text.append("\ncan message  ")
+    for recipient in role.permissions.contact:
+        where = _reader(view, recipient, after=position)
+        text.append(recipient, "" if where else "grey42 strike")
+        text.append(f" (read at {where})  " if where else " (never read)  ", "dim" if where else "grey42")
+    if not role.permissions.contact:
+        text.append("nobody", "dim")
+    inbox = [
+        event
+        for event in view.events
+        if event.get("recipient") == item.task.role
+        and (item.status in ("queued", "failed") or not item.starts or event["time"] <= item.starts[-1])
+    ]
+    text.append(f"\ninbox        {len(inbox)} message{'s' * (len(inbox) != 1)}")
+    for event in inbox:
+        text.append(f"\n  {event.get('role')}: ", "blue")
+        text.append(event.get("body", ""))
+    if item.error:
+        text.append(f"\nlast error   {item.error}", "red")
+    text.append("\n\nPrompt\n", "bold")
+    text.append(item.task.prompt)
+    return text
+
+
+def render_activity(view: RunView, role: str | None = None) -> Text:
+    if not view.events:
+        return Text("Nothing yet. Press s to start the run." if view.status == "not started" else "No activity yet.", "dim")
+    started: dict[str, float] = {}
+    lines = []
+    for event in view.events:
+        kind = event.get("event", "")
+        if kind == "task_started":
+            started[event.get("task")] = event.get("time", 0)
+        if role and role not in (event.get("role"), event.get("recipient")):
+            continue
+        if kind == "message_sent":
+            symbol, color = "✉", "blue"
+            line = Text(f"{event.get('role')} → {event['recipient']}: ", "blue")
+            line.append(event.get("body", ""))
+            where = _reader(view, event["recipient"], sent_at=event.get("time", 0))
+            line.append(f"  (read at {where})" if where else "  (never read)", "dim")
+        else:
+            symbol, color, template = EVENTS.get(kind, ("·", "", kind))
+            fields = {key: event.get(key) or "" for key in ("role", "task", "detail")}
+            line = Text(template.format(**fields), "red" if color == "red" else "")
+            if kind == "task_completed" and event.get("task") in started:
+                line.append(f"  {_duration(event['time'] - started[event['task']])}", "dim")
+        lines.append((event.get("time", 0), symbol, color, line))
+    text = Text()
+    for moment, symbol, color, line in reversed(lines[-ACTIVITY_LINES:]):
+        text.append(time.strftime("%H:%M ", time.localtime(moment)), "dim")
+        text.append(f"{symbol} ", color)
+        text.append_text(line)
+        text.append("\n")
+    return text
+
+
+def initial_selection(view: RunView) -> str:
+    for status in ("running", "failed"):
+        found = next((item.task.id for item in view.tasks if item.status == status), None)
+        if found:
+            return found
+    return "project"
+
+
+class BuildWheelApp(App[None]):
+    TITLE = "build_wheel"
+    CSS = """
+    #status { height: 1; padding: 0 1; background: $panel; text-wrap: nowrap; text-overflow: ellipsis; }
+    #main { height: 1fr; }
+    #tasks { width: auto; max-width: 50%; height: 1fr; }
+    #detail { width: 1fr; padding: 0 1; }
+    #activity { height: auto; max-height: 12; padding: 0 1; }
+    #tasks, #detail, #activity {
+        border: round $primary-darken-1;
+        border-title-color: $accent;
+        border-title-style: bold;
+    }
+    #tasks:focus { border: round $accent; }
+    """
+    # Each key has one visible meaning at a time; check_action picks it from the run status.
+    BINDINGS = [
+        ("s", "start", "Start run"),
+        ("s", "resume", "Continue run"),
+        ("x", "stop", "Stop after this task"),
+        ("e", "edit", "Edit plan"),
+        ("f", "filter", "Filter to this role"),
+        ("q", "leave", "Quit"),
+        ("q", "leave_running", "Quit (run keeps going)"),
+    ]
+
+    def __init__(self, root: Path):
+        super().__init__()
+        self.root = root
+        self.view = load_view(root)
+        self.selected = initial_selection(self.view)
+        running = _running(self.view)
+        self.follow = running is not None and self.selected == running.task.id
+        self.filtering = False
+        self._armed: tuple[str, float] | None = None
+        self._row_keys: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="status")
+        with Horizontal(id="main"):
+            yield DataTable(id="tasks", cursor_type="row", show_header=False)
+            yield VerticalScroll(Static(id="detail-body"), id="detail")
+        yield VerticalScroll(Static(id="activity-body"), id="activity")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        table.border_title = "Run order"
+        # role goes last: it's the column to lose when the list is clipped, and the detail pane repeats it
+        self._columns = [table.add_column(name, key=name, width=9 if name == "time" else None) for name in ("mark", "task", "time", "role")]
+        self.refresh_view()
+        table.focus()
+        self.set_interval(1.0, self.refresh_view)
+
+    def refresh_view(self) -> None:
+        self.view = load_view(self.root)
+        running = _running(self.view)
+        if self.follow and running:
+            self.selected = running.task.id
+        rows = task_rows(self.view)
+        keys = [key for key, _ in rows]
+        table = self.query_one(DataTable)
+        if keys != self._row_keys:
+            table.clear()
+            for key, cells in rows:
+                table.add_row(*cells, key=key)
+            self._row_keys = keys
+        else:
+            for key, cells in rows:
+                for column, cell in zip(self._columns, cells, strict=True):
+                    table.update_cell(key, column, cell)
+        if self.selected not in keys:
+            self.selected = "project"
+        if table.cursor_row != keys.index(self.selected):
+            table.move_cursor(row=keys.index(self.selected))
+        self.query_one("#status", Static).update(render_header(self.view))
+        self._render_selection()
+        self.refresh_bindings()
+
+    def _render_selection(self) -> None:
+        is_task = any(item.task.id == self.selected for item in self.view.tasks)
+        detail = self.query_one("#detail")
+        detail.border_title = "Task" if is_task else "Project"
+        self.query_one("#detail-body", Static).update(render_task(self.view, self.selected) if is_task else render_project(self.view))
+        role = next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None) if self.filtering else None
+        activity = self.query_one("#activity")
+        activity.border_title = f"Activity · {role} only (f: show all)" if role else "Activity · newest first"
+        self.query_one("#activity-body", Static).update(render_activity(self.view, role))
+
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        self.selected = event.row_key.value
+        running = _running(self.view)
+        self.follow = running is not None and self.selected == running.task.id
+        self._render_selection()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Textual 8: True shows the key, None greys it out, False hides it."""
+        status = self.view.status
+        running = status == "running"
+        if action == "start":
+            if status != "not started":
+                return False
+            return True if self.view.plan and not any(level == "error" for level, _ in self.view.findings) else None
+        return {
+            "resume": status in ("stopped", "failed", "blocked", "runner exited"),
+            "stop": running and not self.view.stop_requested,
+            "edit": not running and plan_path(self.root).exists(),
+            "filter": bool(self.view.events),
+            "leave": not running,
+            "leave_running": running,
+        }.get(action, True)
+
+    def _confirmed(self, action: str, prompt: str) -> bool:
+        """Starting and stopping cost agent time, so they take the key twice."""
+        now = time.monotonic()
+        if self._armed and self._armed[0] == action and now - self._armed[1] < CONFIRM_SECONDS:
+            self._armed = None
+            return True
+        self._armed = (action, now)
+        self.notify(prompt, timeout=CONFIRM_SECONDS)
+        return False
+
+    def _launch(self) -> None:
+        try:
+            run_id, _ = launch(self.root)
+        except (PlanError, LaunchError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.follow = True
+        self.notify(f"Run {run_id} started")
+        self.refresh_view()
+
+    def action_start(self) -> None:
+        if self._confirmed("start", "Press s again to start the run"):
+            self._launch()
+
+    def action_resume(self) -> None:
+        if self._confirmed("resume", "Press s again to continue the run"):
+            self._launch()
+
+    def action_stop(self) -> None:
+        if self._confirmed("stop", "Press x again to stop after the current task"):
+            RunStore(self.root).request_stop()
+            self.refresh_view()
+
+    def action_edit(self) -> None:
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        with self.suspend():
+            subprocess.run([*shlex.split(editor), str(plan_path(self.root))])
+        self.refresh_view()
+
+    def action_filter(self) -> None:
+        self.filtering = not self.filtering
+        self._render_selection()
+
+    def action_leave(self) -> None:
+        self.exit()
+
+    def action_leave_running(self) -> None:
+        self.exit()
 
 
 def run_tui(root: Path) -> None:
-    def loop(screen: curses.window) -> None:
-        screen.nodelay(True)
-        while True:
-            _draw(screen, root)
-            try:
-                key = screen.getch()
-            except curses.error:
-                key = -1
-            if key in (ord("q"), ord("Q")):
-                return
-            time.sleep(0.5)
-
-    curses.wrapper(loop)
+    BuildWheelApp(root).run()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -86,6 +87,19 @@ class Task:
         return {"id": self.id, "role": self.role, "prompt": self.prompt, "depends_on": list(self.depends_on)}
 
 
+def run_order(tasks: Iterable[Task]) -> list[Task]:
+    """Tasks in the order RunEngine._select runs them: always the first one whose dependencies are done.
+
+    Tasks that can never run (dependency cycle or unknown dependency) are left out.
+    """
+    pending, done, order = list(tasks), set(), []
+    while task := next((item for item in pending if set(item.depends_on) <= done), None):
+        order.append(task)
+        done.add(task.id)
+        pending.remove(task)
+    return order
+
+
 @dataclass(frozen=True)
 class Plan:
     brief: str
@@ -157,6 +171,9 @@ class Plan:
             unknown = set(task.depends_on) - task_set
             if unknown:
                 raise PlanError(f"task {task.id!r} depends on unknown tasks: {sorted(unknown)}")
+        runnable = {task.id for task in run_order(tasks)}
+        if len(runnable) != len(tasks):
+            raise PlanError(f"task dependencies form a cycle; these can never run: {sorted(task_set - runnable)}")
         return cls(
             brief=brief,
             acceptance=acceptance,

@@ -50,67 +50,73 @@ Then propose one combined plan showing every role's prompt, read paths, write
 paths, contact list, tasks, and dependencies. Wait for my approval. After I
 approve, write the approved .build_wheel/plan.json and run:
 
-build-wheel prepare .
+build-wheel check .
 
-Do not run build-wheel start until I explicitly start the run.
+Fix any errors it reports. Do not run build-wheel start until I explicitly
+start the run.
 ```
 
 The agent will ask clarification questions when the idea is incomplete, then
 show the proposed plan. After approval, the project contains the ready-to-run
-framework metadata:
+plan; the run adds `state.json` and `activity.jsonl` next to it:
 
 ```text
 my-project/
 └── .build_wheel/
-    ├── plan.json
-    ├── state.json
-    └── activity.jsonl
+    └── plan.json
 ```
 
-Start and monitor the autonomous run yourself:
+Review, start, and watch the autonomous run yourself:
 
 ```bash
-build-wheel start .
 build-wheel tui .
 ```
 
-The TUI can be closed without stopping the run. Reconnect or inspect it later:
-
-```bash
-build-wheel status .
-build-wheel tui .
-build-wheel resume .
-build-wheel stop .
-```
+The TUI shows the plan check first; press `s` twice to start. Closing it does
+not stop the run, and `build-wheel tui .` reconnects later.
 
 For an existing repository, run the same workflow from its root. Tell the agent
 which directories are allowed to be read or written when the project has
 existing code; unassigned paths should remain outside worker permissions.
 
-On macOS, unrestricted-network runs use the native Seatbelt backend. Plans
-that choose restricted network access use Anthropic Sandbox Runtime (`srt`),
-which must be installed and available on `PATH`. The runtime fails closed when
-the selected backend is unavailable. Linux's native backend is not wired into
-v1 yet, so an unrestricted Linux run fails rather than silently restricting
+On macOS, runs use the native Seatbelt backend with unrestricted network
+access. The runner also supports Anthropic Sandbox Runtime (`srt`) for
+restricted network access, but plans cannot select it yet. The runtime fails
+closed when the selected backend is unavailable. Linux's native backend is not
+wired into v1 yet, so a Linux run fails rather than silently restricting
 network access. A real run also requires the selected coding CLI to be installed
 and logged in.
 
 ## Lifecycle
 
 The skill creates and gets approval for `.build_wheel/plan.json`. The CLI then
-prepares and runs that plan:
+checks and runs that plan:
 
 ```bash
-build-wheel prepare .
-build-wheel start .
-build-wheel tui .
-build-wheel status .
-build-wheel resume .
-build-wheel stop .
+build-wheel check .   # validate and flag plan problems; changes nothing
+build-wheel start .   # start, or continue a stopped, failed, or crashed run
+build-wheel tui .     # review, start, and watch the run
+build-wheel status .  # raw run state as JSON
+build-wheel stop .    # stop after the current task
 ```
 
-`start` runs detached. `tui` shows activity only. Agent transcripts remain in
-the selected CLI's system-managed session storage, in per-run/per-role
+`start` runs detached and refuses a plan that `check` reports errors for.
+A failed task goes to the recovery role, which retries it or stops the run; a
+task that fails three times stops the run, and `start` continues it with fresh
+attempts. `status` reports a run whose runner process died as `runner exited`.
+`prepare` and `resume` remain as aliases of `check` and `start`.
+
+`tui` is one screen: the run order on the left, details for the selected row
+on the right, and activity, newest first, at the bottom. The `project` row
+shows the plan check (contact edges that can never deliver, paths two roles can
+write, roles that can read `.env`), the acceptance checks, and the brief. A
+task row shows its dependencies, permissions, inbox, last error, and prompt.
+Messages appear in the activity with the task that will read them, since a role
+reads its inbox only when its next task starts. The footer shows only the keys
+that work in the current state: `s` start or continue, `x` stop, `e` edit the
+plan, `f` filter activity to the selected role. Starting and stopping take two
+presses. Runner output goes to `.build_wheel/runner.log`. Agent transcripts
+remain in the selected CLI's system-managed session storage, in per-run/per-role
 namespaces.
 
 ## Role model
