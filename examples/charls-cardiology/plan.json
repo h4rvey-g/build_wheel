@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "project": {
+    "brief": "Use the officially authorized CHARLS dataset to investigate a clinically meaningful cardiology question and produce a reproducible analysis with evidence of genuine improvement over prior research or a well-supported novel finding. Do not fabricate access, data, results, or novelty.",
+    "acceptance": [
+      "Record the official CHARLS data source, waves, codebook versions, access terms, download date, and exact files used; never commit raw restricted data.",
+      "Build a reproducible data audit and preprocessing pipeline with row counts, missingness, variable derivations, exclusions, and a machine-readable data dictionary.",
+      "Define a cardiology phenotype and target question from variables actually available in CHARLS, with clinical justification and an explicit limitations section.",
+      "Compare the proposed method or finding against a documented map of relevant previous research and a strong reproducible baseline.",
+      "Use appropriate longitudinal, subgroup, missing-data, calibration, uncertainty, and sensitivity analyses for the selected question.",
+      "Do not call a result innovative unless it is supported by quantitative evidence, robustness checks, and a direct comparison with prior work or the baseline.",
+      "Produce a report containing methods, results, effect sizes or predictive metrics with uncertainty, failure cases, reproducibility instructions, and a literature comparison table.",
+      "If CHARLS access is unavailable or no result meets the innovation bar, report that outcome explicitly and mark the project incomplete instead of inventing a conclusion."
+    ]
+  },
+  "runtime": {
+    "cli": "pi",
+    "model": null,
+    "overrides": {}
+  },
+  "roles": {
+    "coordinator": {
+      "prompt": "Coordinate the CHARLS cardiology study. Keep the scope tied to the approved acceptance checks, judge information requests, schedule approved tasks, and write concise project decisions and the final report. Never invent data or results.",
+      "permissions": {
+        "read": ["."],
+        "write": [".build_wheel", "reports"],
+        "contact": ["coordinator", "recovery", "git", "qa", "data-engineer", "literature", "clinical-methods", "analyst"]
+      }
+    },
+    "recovery": {
+      "prompt": "Recover a failed study worker. Inspect only the structured failure evidence, choose whether to continue or change to an approved model, and return a concise recovery decision. Do not edit study files or invent workarounds for missing data.",
+      "permissions": {
+        "read": [".build_wheel"],
+        "write": [".build_wheel"],
+        "contact": ["coordinator", "data-engineer", "literature", "clinical-methods", "analyst", "qa"]
+      }
+    },
+    "git": {
+      "prompt": "Manage Git checkpoints for the study. Inspect the assembled diff, preserve provenance, and create requested checkpoints. Never modify source, data, analysis, or reports directly.",
+      "permissions": {
+        "read": ["."],
+        "write": [".git"],
+        "contact": ["coordinator"]
+      }
+    },
+    "qa": {
+      "prompt": "Review the assembled CHARLS study against every acceptance check. Inspect source, analysis, reports, provenance, and worker evidence; run the relevant checks; and decide whether the innovation claim is defensible. Do not edit study source or results.",
+      "permissions": {
+        "read": ["."],
+        "write": ["reports"],
+        "contact": ["coordinator", "analyst"]
+      }
+    },
+    "data-engineer": {
+      "prompt": "Acquire and prepare CHARLS data using only official, authorized access. Build a reproducible, documented pipeline. Treat credentials and restricted raw data as private, never commit raw data, and report access blockers instead of bypassing terms.",
+      "permissions": {
+        "read": ["docs", "data", "scripts"],
+        "write": ["data", "scripts/data", "docs/data"],
+        "contact": ["coordinator", "clinical-methods", "analyst"]
+      }
+    },
+    "literature": {
+      "prompt": "Map cardiology research relevant to the selected CHARLS question. Identify the strongest comparable methods, datasets, outcomes, limitations, and claimed novelty. Record sources and a comparison matrix; do not overstate novelty.",
+      "permissions": {
+        "read": ["docs", "literature"],
+        "write": ["literature", "docs/literature"],
+        "contact": ["coordinator", "clinical-methods", "analyst"]
+      }
+    },
+    "clinical-methods": {
+      "prompt": "Turn the audited CHARLS variables and literature map into a clinically coherent cardiology question and analysis design. Define outcomes, exposures, confounders, estimands or prediction targets, validation, uncertainty, and the predeclared innovation criterion before final results are inspected.",
+      "permissions": {
+        "read": ["data/dictionary", "data/processed", "literature", "docs"],
+        "write": ["analysis/design", "docs/methods"],
+        "contact": ["coordinator", "data-engineer", "literature", "analyst"]
+      }
+    },
+    "analyst": {
+      "prompt": "Execute the approved cardiology analysis reproducibly. Implement strong baselines first, then the proposed method or discovery analysis. Report uncertainty, missing-data behavior, subgroup effects, failure cases, and whether the predeclared innovation criterion was met. Never cherry-pick a favorable result.",
+      "permissions": {
+        "read": ["data/processed", "data/dictionary", "analysis/design", "literature", "scripts", "docs"],
+        "write": ["scripts/analysis", "analysis", "results", "docs/results"],
+        "contact": ["coordinator", "clinical-methods", "qa"]
+      }
+    }
+  },
+  "tasks": [
+    {
+      "id": "acquire-charls",
+      "role": "data-engineer",
+      "prompt": "Find the official CHARLS access point, use only credentials already authorized for this run, download the required waves and codebooks, record provenance and terms, and create a raw-data manifest. If access requires a human action, stop this task as blocked with the exact action required.",
+      "depends_on": []
+    },
+    {
+      "id": "audit-charls",
+      "role": "data-engineer",
+      "prompt": "Audit the acquired data: file integrity, wave coverage, sample sizes, variable availability, missingness, duplicate records, coding changes, and cardiology-relevant fields. Produce data/dictionary and a reproducible preprocessing script.",
+      "depends_on": ["acquire-charls"]
+    },
+    {
+      "id": "literature-map",
+      "role": "literature",
+      "prompt": "Build a focused literature map for cardiology studies using CHARLS or comparable Chinese longitudinal cohorts. Extract methods, outcomes, baselines, validation, effect sizes, and limitations. Identify plausible gaps without calling them novel yet.",
+      "depends_on": []
+    },
+    {
+      "id": "choose-question",
+      "role": "clinical-methods",
+      "prompt": "Select one question that is clinically meaningful and feasible with the audited CHARLS variables. Write the analysis design and predeclare what counts as a significant improvement or a defensible novel finding before model comparison.",
+      "depends_on": ["audit-charls", "literature-map"]
+    },
+    {
+      "id": "build-baselines",
+      "role": "analyst",
+      "prompt": "Implement the approved preprocessing and strong baseline analyses. Use leakage-safe splits or longitudinal design, document the estimand or prediction target, and save reproducible metrics and uncertainty before attempting the proposed innovation.",
+      "depends_on": ["choose-question"]
+    },
+    {
+      "id": "innovation-analysis",
+      "role": "analyst",
+      "prompt": "Run the proposed analysis against the baselines. Quantify practical and statistical improvement or the strength of a new finding. Preserve all primary and negative results and do not change the criterion after seeing outcomes.",
+      "depends_on": ["build-baselines"]
+    },
+    {
+      "id": "robustness",
+      "role": "analyst",
+      "prompt": "Run robustness checks appropriate to the design: alternate phenotype definitions, missing-data strategies, subgroup and sensitivity analyses, temporal or held-out validation, calibration or effect stability, and known confounding limitations.",
+      "depends_on": ["innovation-analysis"]
+    },
+    {
+      "id": "final-review",
+      "role": "qa",
+      "prompt": "Review the full study and decide whether every acceptance check passes. In particular, verify that any innovation claim is directly compared with prior research and the baseline, survives robustness checks, and is not merely a statistically significant but clinically trivial result.",
+      "depends_on": ["robustness"]
+    },
+    {
+      "id": "write-report",
+      "role": "coordinator",
+      "prompt": "Compile the final report under reports/ with provenance, question, methods, baseline comparison, results, uncertainty, robustness, prior-work comparison, limitations, reproducibility commands, and an explicit conclusion about whether the innovation bar was met.",
+      "depends_on": ["final-review"]
+    }
+  ]
+}

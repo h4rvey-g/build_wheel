@@ -1,0 +1,5 @@
+data/raw/
+data/processed/
+results/
+reports/
+.build_wheel/
