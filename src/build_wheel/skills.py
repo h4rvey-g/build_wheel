@@ -24,7 +24,7 @@ def default_skill_dir() -> Path:
 
 
 def skill_sources() -> dict[str, str]:
-    sources = {"build_wheel": BUILD_WHEEL_SKILL_URL}
+    sources = {"build-wheel": BUILD_WHEEL_SKILL_URL}
     sources.update({name: f"{LANGCHAIN_SKILLS_BASE}/{name}/SKILL.md" for name in LANGGRAPH_SKILLS})
     return sources
 

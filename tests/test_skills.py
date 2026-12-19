@@ -16,14 +16,14 @@ class SkillInstallTests(unittest.TestCase):
 
             written = install_skills(Path(directory), fetch=fetch)
             names = sorted(path.parent.name for path in written)
-            self.assertEqual(names, sorted(("build_wheel", *LANGGRAPH_SKILLS)))
+            self.assertEqual(names, sorted(("build-wheel", *LANGGRAPH_SKILLS)))
             self.assertEqual(len(calls), len(LANGGRAPH_SKILLS) + 1)
-            self.assertTrue((Path(directory) / "build_wheel" / "SKILL.md").exists())
+            self.assertTrue((Path(directory) / "build-wheel" / "SKILL.md").exists())
             self.assertNotIn("langchain-fundamentals", names)
 
     def test_existing_skills_require_force(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "build_wheel" / "SKILL.md"
+            target = Path(directory) / "build-wheel" / "SKILL.md"
             target.parent.mkdir(parents=True)
             target.write_text("old")
             with self.assertRaises(FileExistsError):

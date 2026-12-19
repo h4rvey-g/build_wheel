@@ -1,9 +1,9 @@
 ---
-name: build_wheel
+name: build-wheel
 description: Use when a user wants an autonomous multi-agent software project built from a brief, with explicit agent prompts, project-root file permissions, and allowlisted agent communication.
 ---
 
-# build_wheel
+# build-wheel
 
 Use this skill to prepare an autonomous coding run. The user must approve the
 proposed plan before execution starts; after approval there is no routine human

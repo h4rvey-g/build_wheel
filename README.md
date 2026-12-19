@@ -12,7 +12,7 @@ uv tool install git+https://github.com/h4rvey-g/build_wheel.git
 build-wheel install-skills
 ```
 
-`build-wheel install-skills` installs this repository's `build_wheel` skill and
+`build-wheel install-skills` installs this repository's `build-wheel` skill and
 only the LangGraph-specific skills from LangChain's skills repository into
 `~/.agents/skills`. Use `--target-dir PATH` for another skill directory or
 `--force` to replace existing copies.
@@ -37,7 +37,7 @@ pi       # or: claude, codex
 Then ask the agent to use this skill:
 
 ```text
-Use the build_wheel skill to bootstrap this project.
+Use the build-wheel skill to bootstrap this project.
 
 Project idea: <describe the project>
 
