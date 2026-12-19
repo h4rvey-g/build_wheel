@@ -250,6 +250,85 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(runner.most, 1)
 
+    def test_collaboration_subtasks_wait_for_all_dependencies_and_receive_handoffs(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["collaborations"] = {
+            "auth": {"owner": "coordinator", "participants": ["coordinator", "git", "qa"]}
+        }
+        data["tasks"] = [
+            {"id": "backend", "role": "git", "prompt": "backend", "collaboration_id": "auth"},
+            {"id": "frontend", "role": "qa", "prompt": "frontend", "collaboration_id": "auth"},
+            {
+                "id": "integration",
+                "role": "coordinator",
+                "prompt": "integrate",
+                "depends_on": ["backend", "frontend"],
+                "collaboration_id": "auth",
+            },
+        ]
+        runner = TrackingRunner(
+            {
+                "backend": AgentResult(
+                    0,
+                    'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"backend ready","type":"artifact"}',
+                    "",
+                ),
+                "frontend": AgentResult(
+                    0,
+                    'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"frontend ready","type":"artifact"}',
+                    "",
+                ),
+            },
+            delays={"backend": 0.05, "frontend": 0.1},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(runner.requests[-1].task.id, "integration")
+        self.assertEqual(runner.requests[-1].task.collaboration_id, "auth")
+        self.assertIn("backend ready", runner.requests[-1].prompt)
+        self.assertIn("frontend ready", runner.requests[-1].prompt)
+        self.assertRegex(runner.requests[-1].prompt, r"id=[0-9a-f]{12}")
+        self.assertEqual({request.task.id for request in runner.requests[:2]}, {"backend", "frontend"})
+
+    def test_a_message_that_arrives_while_the_recipient_runs_is_kept_for_its_next_task(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["tasks"] = [
+            {"id": "send1", "role": "qa", "prompt": "x"},
+            {"id": "c1", "role": "coordinator", "prompt": "x", "depends_on": ["send1"]},
+            {"id": "send2", "role": "git", "prompt": "x", "depends_on": ["send1"]},
+            {"id": "c2", "role": "coordinator", "prompt": "x", "depends_on": ["c1", "send2"]},
+        ]
+        runner = TrackingRunner(
+            {
+                "send1": AgentResult(0, 'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"first"}', ""),
+                "send2": AgentResult(0, 'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"second"}', ""),
+            },
+            delays={"send1": 0.05, "c1": 0.4, "send2": 0.1, "c2": 0.05},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
+        prompts = {request.task.id: request.prompt for request in runner.requests}
+        self.assertIn("first", prompts["c1"])
+        self.assertNotIn("second", prompts["c1"])  # sent while c1 was already running
+        self.assertIn("second", prompts["c2"])
+        self.assertNotIn("first", prompts["c2"])
+
+    def test_dynamic_subtasks_inherit_the_parent_collaboration(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}}
+        data["tasks"] = [{"id": "coordinate", "role": "coordinator", "prompt": "decompose", "collaboration_id": "auth"}]
+        output = 'BUILD_WHEEL_TASK {"id":"child","role":"qa","prompt":"check"}'
+        runner = FakeRunner([AgentResult(0, output, ""), AgentResult(0, "", "")])
+        with tempfile.TemporaryDirectory() as directory:
+            result = RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(runner.requests[1].task.collaboration_id, "auth")
+        self.assertEqual(runner.requests[1].task.depends_on, ("coordinate",))
+
     def test_a_blocked_task_holds_only_the_tasks_that_depend_on_it(self):
         plan = parallel_plan(
             {"data": "data", "docs": "docs"},

@@ -13,7 +13,15 @@ class ActivityLog:
         self.path = path
 
     def emit(
-        self, event: str, *, role: str | None = None, task: str | None = None, detail: str = "", to: str | None = None
+        self,
+        event: str,
+        *,
+        role: str | None = None,
+        task: str | None = None,
+        detail: str = "",
+        to: str | None = None,
+        collaboration_id: str | None = None,
+        message_id: str | None = None,
     ) -> None:
         record = {
             "time": time.time(),
@@ -24,6 +32,10 @@ class ActivityLog:
         }
         if to:
             record["to"] = to
+        if collaboration_id:
+            record["collaboration_id"] = collaboration_id
+        if message_id:
+            record["message_id"] = message_id
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as stream:
             stream.write(json.dumps(record, separators=(",", ":")) + "\n")

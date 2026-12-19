@@ -41,6 +41,7 @@ EVENTS = {
     "recovery_retry": ("↻", "magenta", "recovery retries {task}"),
     "recovery_stopped": ("■", "red", "recovery stopped the run at {task}"),
     "recovery_failed": ("✗", "red", "recovery failed on {task}: {detail}"),
+    "collaboration_limit": ("⚠", "yellow", "{role} reached the collaboration message limit in {task}: {detail}"),
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
 }
@@ -295,6 +296,13 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(f"  attempt {len(item.starts)}", "magenta")
     model = runtime.get("model") or plan.default_model or "default model"
     text.append(f"\n{item.task.role} · {runtime.get('cli') or plan.default_cli} · {model}", "dim")
+    if item.task.collaboration_id:
+        collaboration = plan.collaborations.get(item.task.collaboration_id)
+        if collaboration:
+            text.append(
+                f"\ncollaboration {collaboration.id} · owner {collaboration.owner} · participants {', '.join(collaboration.participants)}",
+                "cyan",
+            )
     if item.dynamic:
         text.append(" · added by the coordinator", "cyan")
     statuses = {other.task.id: other.status for other in view.tasks}

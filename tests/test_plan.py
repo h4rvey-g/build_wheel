@@ -50,6 +50,45 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(PlanError, "cycle"):
             Plan.from_dict(data)
 
+    def test_collaboration_scopes_tasks_to_participant_roles_and_round_trips(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["collaborations"] = {
+            "auth": {"owner": "coordinator", "participants": ["coordinator", "qa"], "max_messages": 4}
+        }
+        data["tasks"] = [
+            {"id": "build", "role": "qa", "prompt": "build", "collaboration_id": "auth"},
+            {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["build"], "collaboration_id": "auth"},
+        ]
+        plan = Plan.from_dict(data)
+        self.assertEqual(plan.collaborations["auth"].max_messages, 4)
+        self.assertEqual(plan.tasks[1].collaboration_id, "auth")
+        self.assertEqual(Plan.from_dict(plan.to_dict()).to_dict(), plan.to_dict())
+
+    def test_collaboration_rejects_a_non_participant_task_role(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}}
+        data["tasks"] = [{"id": "build", "role": "git", "prompt": "build", "collaboration_id": "auth"}]
+        with self.assertRaisesRegex(PlanError, "not a participant"):
+            Plan.from_dict(data)
+
+    def test_check_warns_when_collaboration_members_cannot_report_or_hand_off(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "git", "qa"]}}
+        data["tasks"] = [
+            {"id": "build", "role": "git", "prompt": "x", "collaboration_id": "auth"},
+            {"id": "test", "role": "qa", "prompt": "y", "depends_on": ["build"], "collaboration_id": "auth"},
+        ]
+        reached = "\n".join(message for _, message in check_plan(Plan.from_dict(data), Path(".")))
+        self.assertNotIn("collaboration auth", reached)  # the template lets every role contact every other
+        data["roles"]["git"]["permissions"]["contact"] = ["coordinator"]  # can report, can't hand off to qa
+        data["roles"]["qa"]["permissions"]["contact"] = []  # can't report to the owner
+        findings = check_plan(Plan.from_dict(data), Path("."))
+        warning = next(message for level, message in findings if "collaboration auth" in message and level == "warning")
+        self.assertIn("git -> qa; qa -> coordinator", warning)
+
     def test_check_finds_template_dead_edges_shared_writes_and_secret_readers(self):
         data = template_plan()
         self.assertIn("error", [level for level, _ in check_plan(Plan.from_dict(data), Path("."))])

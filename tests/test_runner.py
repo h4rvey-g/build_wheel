@@ -109,6 +109,40 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("depends on unknown tasks ['missing']", parse_task_requests(line, "coordinator", ("qa",), set())[1][0])
         self.assertIn("only the coordinator", parse_task_requests(line, "qa", ("qa",), set())[1][0])
 
+    def test_messages_preserve_collaboration_metadata_and_reject_cross_collaboration(self):
+        output = "\n".join(
+            [
+                'BUILD_WHEEL_MESSAGE {"to":"backend","body":"review this","type":"review","collaboration_id":"auth","in_reply_to":"m1","artifact_refs":["api.json"]}',
+                'BUILD_WHEEL_MESSAGE {"to":"backend","body":"wrong","collaboration_id":"other"}',
+            ]
+        )
+        messages, rejected = parse_messages(output, "frontend", ("backend",), collaboration_id="auth")
+        self.assertEqual(
+            messages,
+            (Message("frontend", "backend", "review this", "review", "auth", "m1", ("api.json",)),),
+        )
+        self.assertIn("does not match 'auth'", rejected[0])
+
+    def test_dynamic_task_batch_allows_forward_dependencies_but_rejects_cycles(self):
+        output = "\n".join(
+            [
+                'BUILD_WHEEL_TASK {"id":"second","role":"qa","prompt":"second","depends_on":["first"]}',
+                'BUILD_WHEEL_TASK {"id":"first","role":"qa","prompt":"first"}',
+            ]
+        )
+        tasks, rejected = parse_task_requests(output, "coordinator", ("qa",), set())
+        self.assertEqual([task.id for task in tasks], ["second", "first"])
+        self.assertEqual(rejected, ())
+        cycle = "\n".join(
+            [
+                'BUILD_WHEEL_TASK {"id":"a","role":"qa","prompt":"a","depends_on":["b"]}',
+                'BUILD_WHEEL_TASK {"id":"b","role":"qa","prompt":"b","depends_on":["a"]}',
+            ]
+        )
+        tasks, rejected = parse_task_requests(cycle, "coordinator", ("qa",), set())
+        self.assertEqual(tasks, ())
+        self.assertIn("form a cycle", rejected[0])
+
     def test_blocked_reason_comes_from_json_or_the_raw_line(self):
         self.assertEqual(parse_blocked('x\nBUILD_WHEEL_BLOCKED {"reason":"log in to CHARLS"}'), "log in to CHARLS")
         self.assertEqual(parse_blocked("BUILD_WHEEL_BLOCKED need the API key"), "need the API key")

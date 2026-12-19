@@ -82,6 +82,24 @@ class ViewTests(unittest.TestCase):
         self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
         self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view).plain)
 
+    def test_task_detail_shows_collaboration_context(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            data = template_plan()
+            data["project"] = {"brief": "demo", "acceptance": ["checks pass"]}
+            data["collaborations"] = {
+                "auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}
+            }
+            data["tasks"] = [
+                {"id": "build", "role": "qa", "prompt": "build", "collaboration_id": "auth"},
+                {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["build"], "collaboration_id": "auth"},
+            ]
+            save_plan(plan_path(root), Plan.from_dict(data))
+            view = load_view(root)
+        detail = render_task(view, "report").plain
+        self.assertIn("collaboration auth", detail)
+        self.assertIn("needs        ○ build", detail)
+
     def test_loading_a_folder_without_a_plan_creates_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             view = load_view(Path(directory))

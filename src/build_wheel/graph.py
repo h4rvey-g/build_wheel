@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
@@ -47,29 +48,63 @@ class MessageStore:
             return []
         return json.loads(self.path.read_text())
 
-    def add(self, message: Message) -> None:
+    def add(self, message: Message) -> Message:
+        message = replace(message, message_id=message.message_id or uuid.uuid4().hex[:12])
         messages = self.load()
-        messages.append({"sender": message.sender, "recipient": message.recipient, "body": message.body})
+        messages.append(
+            {
+                "message_id": message.message_id,
+                "sender": message.sender,
+                "recipient": message.recipient,
+                "body": message.body,
+                "type": message.message_type,
+                "collaboration_id": message.collaboration_id,
+                "in_reply_to": message.in_reply_to,
+                "artifact_refs": list(message.artifact_refs),
+            }
+        )
         atomic_json_write(self.path, messages)  # a crash mid-write must not corrupt every inbox
+        return message
 
-    def for_role(self, role: str) -> tuple[list[Message], list[Message]]:
-        """(earlier, new): messages to `role` a finished task of it already read, and the unread rest."""
+    def count(self, collaboration_id: str) -> int:
+        return sum(item.get("collaboration_id") == collaboration_id for item in self.load())
+
+    def for_role(self, role: str, collaboration_id: str | None = None) -> tuple[list[Message], list[Message]]:
+        """(earlier, new): messages to `role` in the collaboration, plus unscoped messages."""
         earlier: list[Message] = []
         new: list[Message] = []
         for item in self.load():
-            if item["recipient"] == role:
-                (earlier if item.get("read") else new).append(Message(item["sender"], item["recipient"], item["body"]))
+            if item["recipient"] != role:
+                continue
+            if collaboration_id is not None and item.get("collaboration_id") not in (None, collaboration_id):
+                continue
+            message = Message(
+                sender=item["sender"],
+                recipient=item["recipient"],
+                body=item["body"],
+                message_type=item.get("type", "message"),
+                collaboration_id=item.get("collaboration_id"),
+                in_reply_to=item.get("in_reply_to"),
+                artifact_refs=tuple(item.get("artifact_refs", [])),
+                message_id=item.get("message_id"),
+            )
+            (earlier if item.get("read") else new).append(message)
         return earlier, new
 
-    def mark_read(self, role: str, count: int) -> None:
-        """Mark the first `count` unread messages to `role` read: the ones its finished task was shown."""
+    def mark_read(self, role: str, count: int, collaboration_id: str | None = None) -> None:
+        """Mark the first shown unread messages to `role` read."""
         if not count:
             return
         messages = self.load()
         for item in messages:
-            if count and item["recipient"] == role and not item.get("read"):
-                item["read"] = True
-                count -= 1
+            if not count:
+                break  # later messages arrived while the task ran; its next task must see them
+            if item["recipient"] != role or item.get("read"):
+                continue
+            if collaboration_id is not None and item.get("collaboration_id") not in (None, collaboration_id):
+                continue
+            item["read"] = True
+            count -= 1
         atomic_json_write(self.path, messages)
 
 
@@ -145,7 +180,7 @@ class RunEngine:
 
     def _start(self, task: Task) -> None:
         role = self.plan.roles[task.role]
-        earlier, new = self.messages.for_role(task.role)
+        earlier, new = self.messages.for_role(task.role, task.collaboration_id)
         request = self._request_for(task, role, task.prompt)
         request = replace(request, prompt=prompt_for(request, role, new, earlier))
         self.store.activity.emit("task_started", role=task.role, task=task.id)
@@ -176,10 +211,41 @@ class RunEngine:
             self.store.activity.emit("marker_rejected", role=task.role, task=task.id, detail=reason)
 
     def _record_messages(self, result: AgentResult, task: Task, role: Role) -> None:
-        messages, rejected = parse_messages(result.output, task.role, role.permissions.contact)
+        messages, rejected = parse_messages(
+            result.output,
+            task.role,
+            role.permissions.contact,
+            task.collaboration_id,
+        )
         for message in messages:
-            self.messages.add(message)
-            self.store.activity.emit("message_sent", role=message.sender, task=task.id, to=message.recipient, detail=message.body)
+            collaboration_id = message.collaboration_id or task.collaboration_id
+            if collaboration_id is not None:
+                collaboration = self.plan.collaborations.get(collaboration_id)
+                if collaboration is None:
+                    rejected = (*rejected, f"unknown collaboration {collaboration_id!r}")
+                    continue
+                if message.recipient not in collaboration.participants:
+                    rejected = (*rejected, f"{message.recipient!r} is not a participant in collaboration {collaboration_id!r}")
+                    continue
+                if self.messages.count(collaboration_id) >= collaboration.max_messages:
+                    self.store.activity.emit(
+                        "collaboration_limit",
+                        role=task.role,
+                        task=task.id,
+                        detail=f"message limit reached for {collaboration_id}",
+                    )
+                    continue
+                message = replace(message, collaboration_id=collaboration_id)
+            message = self.messages.add(message)
+            self.store.activity.emit(
+                "message_sent",
+                role=message.sender,
+                task=task.id,
+                to=message.recipient,
+                detail=message.body,
+                collaboration_id=message.collaboration_id,
+                message_id=message.message_id,
+            )
         self._reject(task, rejected)
 
     def _collect(self, state: GraphState) -> GraphState:
@@ -190,17 +256,36 @@ class RunEngine:
         self._record_messages(result, task, role)
         blocked = parse_blocked(result.output)
         if result.ok or blocked:
-            self.messages.mark_read(task.role, shown)  # a failed attempt is shown them again
+            self.messages.mark_read(task.role, shown, task.collaboration_id)  # a failed attempt is shown them again
         if blocked:
             # Only a person can unblock it, so recovery and retries would only spend agent time; `start` reruns the task.
             state["blocked"].append(task_id)
             self.store.activity.emit("task_blocked", role=task.role, task=task.id, detail=blocked)
         elif result.ok:
-            new_tasks, rejected = parse_task_requests(result.output, task.role, tuple(self.plan.roles), set(self.tasks))
+            new_tasks, rejected = parse_task_requests(
+                result.output,
+                task.role,
+                tuple(self.plan.roles),
+                set(self.tasks),
+                tuple(self.plan.collaborations),
+            )
             self._reject(task, rejected)
             for new_task in new_tasks:
-                if task.id not in new_task.depends_on:
-                    new_task = Task(new_task.id, new_task.role, new_task.prompt, (*new_task.depends_on, task.id))
+                collaboration_id = new_task.collaboration_id or task.collaboration_id
+                if collaboration_id is not None and new_task.role not in self.plan.collaborations[collaboration_id].participants:
+                    self._reject(
+                        task,
+                        (f"role {new_task.role!r} is not a participant in collaboration {collaboration_id!r}",),
+                    )
+                    continue
+                dependencies = new_task.depends_on if task.id in new_task.depends_on else (*new_task.depends_on, task.id)
+                new_task = Task(
+                    new_task.id,
+                    new_task.role,
+                    new_task.prompt,
+                    dependencies,
+                    collaboration_id,
+                )
                 self.tasks[new_task.id] = new_task
                 state.setdefault("pending", []).append(new_task.id)
                 self.store.activity.emit("task_created", role=new_task.role, task=new_task.id, detail=f"by {task.role}")

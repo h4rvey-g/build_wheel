@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -67,11 +67,42 @@ class Role:
 
 
 @dataclass(frozen=True)
+class Collaboration:
+    id: str
+    owner: str
+    participants: tuple[str, ...]
+    max_messages: int = 50
+
+    @classmethod
+    def from_dict(cls, collaboration_id: str, value: Any) -> "Collaboration":
+        if not isinstance(collaboration_id, str) or not collaboration_id.strip():
+            raise PlanError("collaboration ids must be non-empty strings")
+        if not isinstance(value, dict):
+            raise PlanError(f"collaboration {collaboration_id!r} must be an object")
+        owner = value.get("owner")
+        if not isinstance(owner, str) or not owner.strip():
+            raise PlanError(f"collaboration {collaboration_id!r} needs a non-empty owner")
+        participants = string_list(value.get("participants", []), f"collaboration {collaboration_id}.participants")
+        if not participants or owner not in participants:
+            raise PlanError(f"collaboration {collaboration_id!r} owner must be one of its participants")
+        if len(set(participants)) != len(participants):
+            raise PlanError(f"collaboration {collaboration_id!r} participants must be unique")
+        max_messages = value.get("max_messages", 50)
+        if type(max_messages) is not int or max_messages < 1:
+            raise PlanError(f"collaboration {collaboration_id!r}.max_messages must be a whole number of at least 1")
+        return cls(collaboration_id, owner, tuple(participants), max_messages)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"owner": self.owner, "participants": list(self.participants), "max_messages": self.max_messages}
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     role: str
     prompt: str
     depends_on: tuple[str, ...] = ()
+    collaboration_id: str | None = None
 
     @classmethod
     def from_dict(cls, value: Any) -> "Task":
@@ -81,10 +112,25 @@ class Task:
         if not all(isinstance(item, str) and item.strip() for item in (task_id, role, prompt)):
             raise PlanError("each task needs non-empty id, role, and prompt strings")
         depends_on = string_list(value.get("depends_on", []), f"task {task_id}.depends_on")
-        return cls(id=task_id, role=role, prompt=prompt, depends_on=depends_on)
+        collaboration_id = value.get("collaboration_id")
+        if collaboration_id is not None and (not isinstance(collaboration_id, str) or not collaboration_id.strip()):
+            raise PlanError(f"task {task_id!r}.collaboration_id must be a string or null")
+        return cls(
+            id=task_id,
+            role=role,
+            prompt=prompt,
+            depends_on=depends_on,
+            collaboration_id=collaboration_id,
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "role": self.role, "prompt": self.prompt, "depends_on": list(self.depends_on)}
+        return {
+            "id": self.id,
+            "role": self.role,
+            "prompt": self.prompt,
+            "depends_on": list(self.depends_on),
+            **({"collaboration_id": self.collaboration_id} if self.collaboration_id else {}),
+        }
 
 
 def run_order(tasks: Iterable[Task]) -> list[Task]:
@@ -119,6 +165,7 @@ class Plan:
     tasks: tuple[Task, ...]
     parallel: int = 3
     version: int = 1
+    collaborations: dict[str, Collaboration] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, value: Any) -> "Plan":
@@ -169,6 +216,18 @@ class Plan:
             unknown = set(role.permissions.contact) - set(roles)
             if unknown:
                 raise PlanError(f"role {name!r} contacts unknown roles: {sorted(unknown)}")
+        raw_collaborations = value.get("collaborations", {})
+        if not isinstance(raw_collaborations, dict):
+            raise PlanError("collaborations must be an object")
+        collaborations = {
+            collaboration_id: Collaboration.from_dict(collaboration_id, collaboration)
+            for collaboration_id, collaboration in raw_collaborations.items()
+        }
+        for collaboration_id, collaboration in collaborations.items():
+            unknown = set(collaboration.participants) - set(roles)
+            if unknown:
+                raise PlanError(f"collaboration {collaboration_id!r} uses unknown roles: {sorted(unknown)}")
+
         raw_tasks = value.get("tasks", [])
         if not isinstance(raw_tasks, list):
             raise PlanError("tasks must be a list")
@@ -183,6 +242,14 @@ class Plan:
             unknown = set(task.depends_on) - task_set
             if unknown:
                 raise PlanError(f"task {task.id!r} depends on unknown tasks: {sorted(unknown)}")
+            if task.collaboration_id is not None:
+                collaboration = collaborations.get(task.collaboration_id)
+                if collaboration is None:
+                    raise PlanError(f"task {task.id!r} uses unknown collaboration {task.collaboration_id!r}")
+                if task.role not in collaboration.participants:
+                    raise PlanError(
+                        f"task {task.id!r} role {task.role!r} is not a participant in collaboration {task.collaboration_id!r}"
+                    )
         runnable = {task.id for task in run_order(tasks)}
         if len(runnable) != len(tasks):
             raise PlanError(f"task dependencies form a cycle; these can never run: {sorted(task_set - runnable)}")
@@ -195,6 +262,7 @@ class Plan:
             roles=roles,
             tasks=tasks,
             parallel=parallel,
+            collaborations=collaborations,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,6 +275,7 @@ class Plan:
                 "parallel": self.parallel,
                 "overrides": self.role_runtime,
             },
+            "collaborations": {name: collaboration.to_dict() for name, collaboration in self.collaborations.items()},
             "roles": {name: role.to_dict() for name, role in self.roles.items()},
             "tasks": [task.to_dict() for task in self.tasks],
         }

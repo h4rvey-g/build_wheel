@@ -56,6 +56,33 @@ of its tasks starts, so a message is sure to be read only by a task that
 depends on the sender's task. Write every ordering the plan relies on as a
 dependency.
 
+Keep one role as the owner of each atomic task. When several roles must
+collaborate on one logical feature, add a `collaborations` entry and put the
+subtasks in the same collaboration with `collaboration_id`:
+
+```json
+{
+  "collaborations": {
+    "feature": {
+      "owner": "coordinator",
+      "participants": ["coordinator", "backend", "qa"],
+      "max_messages": 50
+    }
+  },
+  "tasks": [
+    {"id": "build", "role": "backend", "collaboration_id": "feature"},
+    {"id": "test", "role": "qa", "collaboration_id": "feature", "depends_on": ["build"]}
+  ]
+}
+```
+
+`depends_on` is the execution DAG. A subtask that needs another subtask's
+result must depend on it; independent subtasks can run in parallel. The
+runtime accepts forward references within one coordinator task batch, but
+rejects unknown dependencies and cycles. Coordinator-created subtasks inherit
+the current collaboration when omitted. Collaboration messages are scoped and
+may carry a type, reply reference, and artifact references.
+
 A worker that needs something only a person can provide (access, credentials,
 a decision) blocks its task with the exact action required. Tasks that don't
 depend on it keep running; `start` reruns it once the person has done it. Put
@@ -89,7 +116,9 @@ build-wheel check .
 Fix every `error:` line and rerun. Review `warning:` lines with the user,
 especially contact edges that may never deliver: a message is sure to be read
 only by a recipient task that depends on the sender's task, so add the
-dependency or drop the edge.
+dependency or drop the edge. For a collaboration warning, add the missing
+contact edges: every member must be able to contact the owner, and each
+subtask's role must be able to contact the roles of subtasks that depend on it.
 
 Tell the user to review and start the run themselves:
 

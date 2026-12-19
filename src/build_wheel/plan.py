@@ -77,6 +77,32 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
                 f"{count} of {len(edges)} contact edges may never deliver, because no task of the recipient depends on a task of the sender: {detail}",
             )
         )
+    # Collaboration members report to the owner and hand results to the tasks that depend on theirs;
+    # the runtime drops a message whose recipient isn't in the sender's contact list.
+    roles_of = {task.id: (task.role, task.collaboration_id) for task in plan.tasks}
+    for collaboration in plan.collaborations.values():
+        needed = {(member, collaboration.owner) for member in collaboration.participants}
+        for task in plan.tasks:
+            if task.collaboration_id == collaboration.id:
+                needed.update(
+                    (roles_of[upstream][0], task.role)
+                    for upstream in task.depends_on
+                    if roles_of[upstream][1] == collaboration.id
+                )
+        missing = sorted(
+            (sender, recipient)
+            for sender, recipient in needed
+            if sender != recipient and recipient not in plan.roles[sender].permissions.contact
+        )
+        if missing:
+            detail = "; ".join(f"{sender} -> {recipient}" for sender, recipient in missing)
+            findings.append(
+                (
+                    "warning",
+                    f"collaboration {collaboration.id}: these members can't message each other (report to the owner "
+                    f"or hand off along a dependency), so those messages are dropped: {detail}",
+                )
+            )
     writes = [(name, path) for name, role in plan.roles.items() for path in role.permissions.write if not covers(PLAN_DIR, path)]
     for index, (first, first_path) in enumerate(writes):
         for second, second_path in writes[index + 1 :]:
@@ -103,6 +129,7 @@ def template_plan() -> dict[str, Any]:
             "acceptance": ["Replace this with an observable acceptance check."],
         },
         "runtime": {"cli": "pi", "model": None, "parallel": 3, "overrides": {}},
+        "collaborations": {},
         "roles": roles,
         "tasks": [],
     }

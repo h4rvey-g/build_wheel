@@ -115,8 +115,9 @@ activity with the reason. `status` reports a run whose runner process died as
 
 `tui` is one screen: the run order on the left, details for the selected row
 on the right, and activity, newest first, at the bottom. The `project` row
-shows the plan check (contact edges that may never deliver, paths two roles can
-write, roles that can read `.env`), the acceptance checks, and the brief. A
+shows the plan check (contact edges that may never deliver, collaboration
+members that can't reach each other, paths two roles can write, roles that can
+read `.env`), the acceptance checks, and the brief. A
 task row shows its dependencies, permissions, inbox, last error or blocker, and
 prompt.
 Messages appear in the activity with the task that will read them, since a role
@@ -155,6 +156,41 @@ between them is guessed before either exists. Give a role every layer of its
 feature; separate roles pay off when they need different permissions, produce
 something checkable on its own, or write separate parts of the project and can
 therefore run in parallel.
+
+## Collaborations
+
+Keep one owner per atomic task. When one logical feature needs several roles, group its tasks in a collaboration:
+
+```json
+{
+  "collaborations": {
+    "auth-feature": {
+      "owner": "coordinator",
+      "participants": ["coordinator", "backend", "frontend", "qa"],
+      "max_messages": 50
+    }
+  },
+  "tasks": [
+    {
+      "id": "backend",
+      "role": "backend",
+      "collaboration_id": "auth-feature",
+      "prompt": "Implement the API"
+    },
+    {
+      "id": "integration",
+      "role": "qa",
+      "collaboration_id": "auth-feature",
+      "depends_on": ["backend"],
+      "prompt": "Run the integration checks"
+    }
+  ]
+}
+```
+
+`depends_on` remains the execution dependency graph. A task starts only after every listed task succeeds, so use it whenever one subtask needs another subtask's result. Independent subtasks can run in parallel. A task's role must be a participant in its collaboration. Collaboration messages are scoped and can include `type`, `in_reply_to`, and `artifact_refs`; the runtime rejects messages sent outside the collaboration. `check` warns when a member can't contact the collaboration owner, or when a task's role can't contact the role of a task in the same collaboration that depends on it.
+
+Coordinator-created tasks inherit the current collaboration when no `collaboration_id` is specified. A batch may refer to a task declared later in the same output, but unknown dependencies and dependency cycles are rejected.
 
 ## Development
 
