@@ -3,3 +3,5 @@ data/processed/
 results/
 reports/
 .build_wheel/
+.env
+.env.keys
