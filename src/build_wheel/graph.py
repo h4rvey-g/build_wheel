@@ -7,9 +7,12 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .activity import RunStore
+from .activity import RunStore, atomic_json_write
 from .models import Plan, Role, Task
 from .runner import AgentRequest, AgentResult, AgentRunner, Message, parse_task_requests, prompt_for
+
+
+MAX_ATTEMPTS = 3  # runs of one task per start; after that the run fails instead of looping through recovery
 
 
 class GraphState(TypedDict, total=False):
@@ -18,7 +21,6 @@ class GraphState(TypedDict, total=False):
     pending: list[str]
     status: str
     failure: str
-    retry_model: str | None
 
 
 class MessageStore:
@@ -33,8 +35,7 @@ class MessageStore:
     def add(self, message: Message) -> None:
         messages = self.load()
         messages.append({"sender": message.sender, "recipient": message.recipient, "body": message.body})
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(messages, indent=2) + "\n")
+        atomic_json_write(self.path, messages)  # a crash mid-write must not corrupt every inbox
 
     def for_role(self, role: str) -> list[Message]:
         return [
@@ -53,6 +54,7 @@ class RunEngine:
         self.store = store or RunStore(project_root)
         self.messages = MessageStore(project_root)
         self.tasks = {task.id: task for task in plan.tasks}
+        self.failures: dict[str, int] = {}
 
     def _state(self) -> GraphState:
         persisted = self.store.load()
@@ -114,7 +116,7 @@ class RunEngine:
     def _record_messages(self, result: AgentResult, task_id: str) -> None:
         for message in result.messages:
             self.messages.add(message)
-            self.store.activity.emit("message_sent", role=message.sender, task=task_id, detail=f"to {message.recipient}")
+            self.store.activity.emit("message_sent", role=message.sender, task=task_id, to=message.recipient, detail=message.body)
 
     def _execute(self, state: GraphState) -> GraphState:
         task_id = state["current"]
@@ -145,19 +147,25 @@ class RunEngine:
             state["pending"] = [item for item in state.get("pending", []) if item != task_id]
             self.store.activity.emit("task_completed", role=task.role, task=task.id)
             state["status"] = "running"
+            state["current"] = None
         else:
-            state["failure"] = result.error or f"agent exited with status {result.exit_code}"
-            state["status"] = "recovering"
-            self.store.activity.emit("task_failed", role=task.role, task=task.id, detail=state["failure"])
-        state["current"] = None
+            # `current` stays set: _recover must know which task failed.
+            failure = result.error or f"agent exited with status {result.exit_code}"
+            self.failures[task_id] = self.failures.get(task_id, 0) + 1
+            if self.failures[task_id] >= MAX_ATTEMPTS:
+                failure += f" (gave up after {MAX_ATTEMPTS} attempts)"
+                state["status"] = "failed"
+            elif self.store.stop_requested():
+                state["status"] = "stopped"  # stop means after this task, so skip the recovery agent
+            else:
+                state["status"] = "recovering"
+            state["failure"] = failure
+            self.store.activity.emit("task_failed", role=task.role, task=task.id, detail=failure)
         self._persist(state)
         return state
 
     def _recover(self, state: GraphState) -> GraphState:
-        task_id = state.get("current") or next(
-            (task_id for task_id in state.get("pending", []) if task_id in self.tasks),
-            None,
-        )
+        task_id = state.get("current")
         if not task_id:
             state["status"] = "failed"
             return state
@@ -193,7 +201,8 @@ class RunEngine:
             self._persist(state)
             return state
         action = "continue"
-        marker = next((line for line in result.output.splitlines() if line.startswith("BUILD_WHEEL_RECOVERY ")), "")
+        lines = (line.strip() for line in result.output.splitlines())
+        marker = next((line for line in lines if line.startswith("BUILD_WHEEL_RECOVERY ")), "")
         if marker:
             try:
                 action = json.loads(marker.removeprefix("BUILD_WHEEL_RECOVERY ")).get("action", "continue")
@@ -247,4 +256,5 @@ class RunEngine:
 
     def run(self) -> GraphState:
         self.store.activity.emit("run_started", detail=self.run_id)
-        return self.graph().invoke(self._state())
+        # langgraph 0.2 (allowed by pyproject) stops at 25 steps by default; each task takes two or three.
+        return self.graph().invoke(self._state(), {"recursion_limit": 10_000})

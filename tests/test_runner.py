@@ -1,4 +1,4 @@
-import os
+import json
 import shutil
 import tempfile
 import unittest
@@ -6,7 +6,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from build_wheel.models import Permissions, Role, Task
-from build_wheel.runner import AgentRequest, AgentResult, SubprocessRunner, parse_messages, prepare_pi_agent_dir, seatbelt_profile, srt_settings
+from build_wheel.runner import (
+    AgentRequest,
+    SubprocessRunner,
+    assistant_text,
+    parse_messages,
+    prepare_pi_agent_dir,
+    seatbelt_profile,
+    srt_settings,
+)
 
 
 class RunnerTests(unittest.TestCase):
@@ -67,6 +75,34 @@ class RunnerTests(unittest.TestCase):
         )
         messages = parse_messages(output, "frontend", ("backend",))
         self.assertEqual([(item.recipient, item.body) for item in messages], [("backend", "allowed")])
+
+    def test_markers_are_read_from_the_agent_text_in_cli_json_output(self):
+        marker = 'BUILD_WHEEL_MESSAGE {"to":"backend","body":"%s"}'
+        pi = [
+            {"type": "session", "version": 3},
+            {"type": "message_end", "message": {"role": "user", "content": marker % "prompt example"}},
+            {"type": "message_end", "message": {"role": "toolResult", "content": [{"type": "text", "text": marker % "file contents"}]}},
+            {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done.\n" + marker % "from pi"}]}},
+        ]
+        claude = [{"type": "result", "result": marker % "from claude"}, [{"type": "system"}, {"type": "result", "result": marker % "array"}]]
+        codex = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": marker % "from codex"}},
+            {"id": "0", "msg": {"type": "agent_message", "message": marker % "from old codex"}},
+        ]
+        for records, expected in ((pi, ["from pi"]), (claude, ["from claude", "array"]), (codex, ["from codex", "from old codex"])):
+            stdout = "\n".join(json.dumps(record) for record in records)
+            messages = parse_messages(assistant_text(stdout), "frontend", ("backend",))
+            self.assertEqual([item.body for item in messages], expected)
+        self.assertEqual(assistant_text(marker % "plain"), marker % "plain")
+
+    def test_unsupported_sandbox_backend_is_reported_as_such(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = Role("work", Permissions.from_dict({}))
+            request = AgentRequest("worker", Task("task", "worker", "work"), "work", "run-worker")
+            with patch("build_wheel.runner.shutil.which", return_value=None):
+                result = SubprocessRunner("pi", "run", sandbox="native-linux").run(request, role, root, root / ".build_wheel")
+            self.assertEqual(result.error, "unsupported sandbox backend: native-linux")
 
 
 if __name__ == "__main__":

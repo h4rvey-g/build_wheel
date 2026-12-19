@@ -53,6 +53,43 @@ class AgentRunner(Protocol):
         ...
 
 
+def assistant_text(stdout: str) -> str:
+    """The agent's own words from a CLI's output, where the BUILD_WHEEL_* marker lines live.
+
+    `pi --mode json` and `codex exec --json` print JSONL events and `claude --output-format json` prints
+    one result object, so markers sit inside JSON strings. Prompt echoes and tool output are skipped, so
+    the example markers in the prompt or a file's contents can't pose as the agent. Non-JSON lines pass
+    through unchanged for plain-text CLIs.
+    """
+    texts: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            texts.append(line)
+            continue
+        for record in parsed if isinstance(parsed, list) else [parsed]:  # some claude versions print an array
+            if not isinstance(record, dict):
+                continue
+            message = record.get("message")
+            item = record.get("item") or record.get("msg")
+            if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":  # pi
+                content = message.get("content")
+                blocks = content if isinstance(content, list) else []
+                texts.extend(
+                    block["text"]
+                    for block in blocks
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+                )
+            elif record.get("type") == "result" and isinstance(record.get("result"), str):  # claude
+                texts.append(record["result"])
+            elif isinstance(item, dict) and item.get("type") == "agent_message":  # codex: item.completed, or older msg events
+                text = item.get("text") or item.get("message")
+                if isinstance(text, str):
+                    texts.append(text)
+    return "\n".join(texts)
+
+
 def parse_messages(output: str, sender: str, allowed: tuple[str, ...]) -> tuple[Message, ...]:
     messages: list[Message] = []
     for line in output.splitlines():
@@ -83,7 +120,8 @@ def parse_task_requests(output: str, sender: str, allowed_roles: tuple[str, ...]
             task = Task.from_dict(json.loads(match.group(1)))
         except (ValueError, TypeError):
             continue
-        if task.id in seen or task.role not in allowed_roles:
+        # A dependency on a task that doesn't exist could never be met and would block the run.
+        if task.id in seen or task.role not in allowed_roles or not set(task.depends_on) <= seen:
             continue
         tasks.append(task)
         seen.add(task.id)
@@ -288,6 +326,8 @@ class SubprocessRunner:
                 backend = "seatbelt" if self.network_mode == "unrestricted" else "srt"
             else:
                 backend = "srt" if self.network_mode == "restricted" else "native-linux"
+        if backend not in ("seatbelt", "srt"):
+            return AgentResult(127, "", f"unsupported sandbox backend: {backend}")
         binary_name = "sandbox-exec" if backend == "seatbelt" else "srt"
         sandbox_binary = shutil.which(binary_name)
         if sandbox_binary is None:
@@ -314,11 +354,9 @@ class SubprocessRunner:
         if backend == "seatbelt":
             profile = seatbelt_profile(project_root, role, system_read, system_write, temporary_dir)
             command = [sandbox_binary, "-p", profile, *agent_command]
-        elif backend == "srt":
+        else:
             settings_path.write_text(json.dumps(srt_settings(project_root, role, system_read, system_write), indent=2) + "\n")
             command = [sandbox_binary, "--settings", str(settings_path), *agent_command]
-        else:
-            return AgentResult(127, "", f"unsupported sandbox backend: {backend}")
         environment = os.environ.copy()
         environment.update({"BUILD_WHEEL_ROLE": request.role_name, "BUILD_WHEEL_RUN_ID": self.run_id, "TMPDIR": str(temporary_dir)})
         if request.cli == "codex":
@@ -329,7 +367,7 @@ class SubprocessRunner:
             process = subprocess.run(command, cwd=project_root, env=environment, capture_output=True, text=True)
         except OSError as exc:
             return AgentResult(127, "", str(exc))
-        output = process.stdout or ""
+        output = assistant_text(process.stdout or "")
         messages = parse_messages(output, request.role_name, role.permissions.contact)
         return AgentResult(process.returncode, output, (process.stderr or "").strip()[-500:], messages)
 
