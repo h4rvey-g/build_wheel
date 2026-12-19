@@ -88,7 +88,7 @@ class Task:
 
 
 def run_order(tasks: Iterable[Task]) -> list[Task]:
-    """Tasks in the order RunEngine._select runs them: always the first one whose dependencies are done.
+    """Tasks in the order RunEngine starts them with runtime.parallel 1: always the first one whose dependencies are done.
 
     Tasks that can never run (dependency cycle or unknown dependency) are left out.
     """
@@ -100,6 +100,14 @@ def run_order(tasks: Iterable[Task]) -> list[Task]:
     return order
 
 
+def ancestors(tasks: Iterable[Task]) -> dict[str, set[str]]:
+    """Each task's direct and indirect dependencies: the tasks sure to have finished before it starts."""
+    result: dict[str, set[str]] = {}
+    for task in run_order(tasks):  # dependencies come first
+        result[task.id] = set(task.depends_on).union(*(result.get(item, set()) for item in task.depends_on))
+    return result
+
+
 @dataclass(frozen=True)
 class Plan:
     brief: str
@@ -109,6 +117,7 @@ class Plan:
     role_runtime: dict[str, dict[str, str | None]]
     roles: dict[str, Role]
     tasks: tuple[Task, ...]
+    parallel: int = 3
     version: int = 1
 
     @classmethod
@@ -132,6 +141,9 @@ class Plan:
         default_model = runtime.get("model")
         if default_model is not None and not isinstance(default_model, str):
             raise PlanError("runtime.model must be a string or null")
+        parallel = runtime.get("parallel", 3)
+        if type(parallel) is not int or parallel < 1:  # type(), because bool is an int
+            raise PlanError("runtime.parallel must be a whole number of at least 1")
         raw_overrides = runtime.get("overrides", {})
         if not isinstance(raw_overrides, dict):
             raise PlanError("runtime.overrides must be an object")
@@ -182,6 +194,7 @@ class Plan:
             role_runtime=role_runtime,
             roles=roles,
             tasks=tasks,
+            parallel=parallel,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -191,6 +204,7 @@ class Plan:
             "runtime": {
                 "cli": self.default_cli,
                 "model": self.default_model,
+                "parallel": self.parallel,
                 "overrides": self.role_runtime,
             },
             "roles": {name: role.to_dict() for name, role in self.roles.items()},

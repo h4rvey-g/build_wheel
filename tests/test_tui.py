@@ -55,7 +55,7 @@ class ViewTests(unittest.TestCase):
         self.assertTrue(activity.split("\n")[0].endswith("git started review"))  # newest first
         self.assertIn("qa → coordinator: built and tested  (read at #3 report)", activity)
         self.assertNotIn("qa →", render_activity(view, role="git").plain)
-        self.assertIn("qa (never read)", render_task(view, "report").plain)  # qa has no task after report
+        self.assertIn("qa (no later task sure to read it)", render_task(view, "report").plain)  # no qa task depends on report
 
     def test_dead_runner_is_reported_instead_of_running(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -64,6 +64,23 @@ class ViewTests(unittest.TestCase):
             view = load_view(root)
         self.assertEqual(view.status, "runner exited")
         self.assertEqual(view.tasks[1].status, "queued")
+
+    def test_a_blocked_task_shows_what_a_person_must_do(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(
+                root,
+                state={"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0},
+                events=[
+                    {"time": 10, "event": "task_started", "role": "qa", "task": "build", "detail": ""},
+                    {"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"},
+                ],
+            )
+            view = load_view(root)
+        self.assertEqual(view.tasks[0].status, "blocked")
+        self.assertIn("build needs: log in to CHARLS", render_header(view).plain)
+        self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
+        self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view).plain)
 
     def test_loading_a_folder_without_a_plan_creates_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -103,7 +120,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((root / ".build_wheel" / "stop.request").exists())
                 await pilot.press("x")
                 self.assertTrue((root / ".build_wheel" / "stop.request").exists())
-                self.assertIn("stopping after this task", str(app.query_one("#status").render()))
+                self.assertIn("stopping after the running tasks", str(app.query_one("#status").render()))
                 await pilot.press("up")
                 self.assertEqual(app.selected, "build")
                 self.assertFalse(app.follow)

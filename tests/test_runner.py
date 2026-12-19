@@ -8,10 +8,15 @@ from unittest.mock import patch
 from build_wheel.models import Permissions, Role, Task
 from build_wheel.runner import (
     AgentRequest,
+    Message,
     SubprocessRunner,
     assistant_text,
+    parse_blocked,
     parse_messages,
+    parse_task_requests,
     prepare_pi_agent_dir,
+    prompt_for,
+    run_until_idle,
     seatbelt_profile,
     srt_settings,
 )
@@ -64,7 +69,8 @@ class RunnerTests(unittest.TestCase):
             request = AgentRequest("worker", task, "work", "run-worker", cli=str(script))
             result = SubprocessRunner(str(script), "run", sandbox="seatbelt").run(request, role, root, root / ".build_wheel")
             self.assertTrue(result.ok, result.error)
-            self.assertEqual([(item.recipient, item.body) for item in result.messages], [("coordinator", "ready")])
+            messages, _ = parse_messages(result.output, "worker", role.permissions.contact)
+            self.assertEqual([(item.recipient, item.body) for item in messages], [("coordinator", "ready")])
 
     def test_messages_reject_unlisted_recipients(self):
         output = '\n'.join(
@@ -73,8 +79,10 @@ class RunnerTests(unittest.TestCase):
                 'BUILD_WHEEL_MESSAGE {"to":"secret","body":"blocked"}',
             ]
         )
-        messages = parse_messages(output, "frontend", ("backend",))
+        messages, rejected = parse_messages(output, "frontend", ("backend",))
         self.assertEqual([(item.recipient, item.body) for item in messages], [("backend", "allowed")])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("'secret' is not an allowed contact", rejected[0])
 
     def test_markers_are_read_from_the_agent_text_in_cli_json_output(self):
         marker = 'BUILD_WHEEL_MESSAGE {"to":"backend","body":"%s"}'
@@ -91,9 +99,35 @@ class RunnerTests(unittest.TestCase):
         ]
         for records, expected in ((pi, ["from pi"]), (claude, ["from claude", "array"]), (codex, ["from codex", "from old codex"])):
             stdout = "\n".join(json.dumps(record) for record in records)
-            messages = parse_messages(assistant_text(stdout), "frontend", ("backend",))
+            messages, _ = parse_messages(assistant_text(stdout), "frontend", ("backend",))
             self.assertEqual([item.body for item in messages], expected)
         self.assertEqual(assistant_text(marker % "plain"), marker % "plain")
+
+    def test_task_lines_from_other_roles_or_with_unknown_dependencies_are_rejected_with_a_reason(self):
+        line = 'BUILD_WHEEL_TASK {"id":"t","role":"qa","prompt":"p","depends_on":["missing"]}'
+        self.assertEqual(parse_task_requests(line, "coordinator", ("qa",), set())[0], ())
+        self.assertIn("depends on unknown tasks ['missing']", parse_task_requests(line, "coordinator", ("qa",), set())[1][0])
+        self.assertIn("only the coordinator", parse_task_requests(line, "qa", ("qa",), set())[1][0])
+
+    def test_blocked_reason_comes_from_json_or_the_raw_line(self):
+        self.assertEqual(parse_blocked('x\nBUILD_WHEEL_BLOCKED {"reason":"log in to CHARLS"}'), "log in to CHARLS")
+        self.assertEqual(parse_blocked("BUILD_WHEEL_BLOCKED need the API key"), "need the API key")
+        self.assertIsNone(parse_blocked("all done"))
+
+    def test_earlier_inbox_messages_are_repeated_only_for_clis_that_start_fresh(self):
+        role = Role("work", Permissions.from_dict({}))
+        new, earlier = [Message("qa", "work", "fresh news")], [Message("qa", "work", "old news")]
+        for cli, repeats in (("pi", False), ("codex", True)):
+            prompt = prompt_for(AgentRequest("work", Task("t", "work", "do"), "do", "s", cli=cli), role, new, earlier)
+            self.assertIn("fresh news", prompt)
+            self.assertEqual("old news" in prompt, repeats, cli)
+
+    def test_idle_watchdog_stops_a_silent_agent_but_not_one_that_keeps_printing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            chatty = ["sh", "-c", "for i in 1 2 3 4; do echo $i; sleep 0.3; done"]
+            self.assertEqual(run_until_idle(chatty, Path(directory), {}, idle_timeout=1.0), (0, "1\n2\n3\n4\n", ""))
+            silent = ["sh", "-c", "echo started; sleep 30"]
+            self.assertEqual(run_until_idle(silent, Path(directory), {}, idle_timeout=0.5), (None, "started\n", ""))
 
     def test_unsupported_sandbox_backend_is_reported_as_such(self):
         with tempfile.TemporaryDirectory() as directory:

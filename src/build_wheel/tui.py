@@ -18,16 +18,25 @@ from textual.widgets import DataTable, Footer, Static
 
 from .activity import RunStore
 from .cli import LaunchError, launch
-from .models import Plan, PlanError, Task, run_order
+from .models import Plan, PlanError, Task, ancestors, run_order
 from .plan import check_plan, load_plan, plan_path
 
-TASK_STYLE = {"done": ("✓", "green"), "running": ("●", "yellow"), "failed": ("✗", "red"), "queued": ("○", "grey50")}
+TASK_STYLE = {
+    "done": ("✓", "green"),
+    "running": ("●", "yellow"),
+    "failed": ("✗", "red"),
+    "blocked": ("⊘", "red"),
+    "queued": ("○", "grey50"),
+}
+WAITING = ("queued", "failed", "blocked")  # task statuses that still have a start ahead
 RUN_STYLE = {"not started": "black on cyan", "running": "black on yellow", "completed": "black on green", "stopped": "black on dark_orange"}
 EVENTS = {
     "run_started": ("▷", "", "run started"),
     "task_started": ("▶", "yellow", "{role} started {task}"),
     "task_completed": ("✓", "green", "{role} finished {task}"),
     "task_failed": ("✗", "red", "{role} failed {task}: {detail}"),
+    "task_blocked": ("⊘", "red", "{role} is blocked on {task}, needs: {detail}"),
+    "marker_rejected": ("⚠", "yellow", "{role} line dropped in {task}: {detail}"),
     "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
     "recovery_retry": ("↻", "magenta", "recovery retries {task}"),
     "recovery_stopped": ("■", "red", "recovery stopped the run at {task}"),
@@ -42,7 +51,7 @@ ACTIVITY_LINES = 200
 @dataclass
 class TaskView:
     task: Task
-    status: str  # done | running | failed | queued
+    status: str  # done | running | failed | blocked | queued
     starts: list[float] = field(default_factory=list)
     ended: float | None = None
     error: str = ""
@@ -114,7 +123,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
     ordered += [task for task in tasks if task not in ordered]  # tasks that can never run go last
     lifecycle: dict[str, list[dict[str, Any]]] = {}
     for event in events:
-        if event.get("event") in ("task_started", "task_completed", "task_failed"):
+        if event.get("event") in ("task_started", "task_completed", "task_failed", "task_blocked"):
             lifecycle.setdefault(event.get("task"), []).append(event)
     completed = set(state.get("completed", []))
     for task in ordered:
@@ -126,6 +135,8 @@ def load_view(root: Path, now: float | None = None) -> RunView:
             task_status = "running"
         elif last == "task_failed":
             task_status = "failed"
+        elif last == "task_blocked":
+            task_status = "blocked"
         else:
             task_status = "queued"
         view.tasks.append(
@@ -133,8 +144,8 @@ def load_view(root: Path, now: float | None = None) -> RunView:
                 task,
                 task_status,
                 starts=[event["time"] for event in mine if event["event"] == "task_started"],
-                ended=mine[-1]["time"] if last in ("task_completed", "task_failed") else None,
-                error=next((event.get("detail", "") for event in reversed(mine) if event["event"] == "task_failed"), ""),
+                ended=mine[-1]["time"] if last in ("task_completed", "task_failed", "task_blocked") else None,
+                error=next((event.get("detail", "") for event in reversed(mine) if event["event"] in ("task_failed", "task_blocked")), ""),
                 dynamic=task.id not in static_ids,
             )
         )
@@ -163,14 +174,22 @@ def _running(view: RunView) -> TaskView | None:
     return next((item for item in view.tasks if item.status == "running"), None)
 
 
-def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, after: int = -1) -> str | None:
-    """Where a message to `recipient` is read: inboxes are only read when the recipient's next task starts."""
+def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, after: str | None = None) -> str | None:
+    """Where a message to `recipient` is read: inboxes are only read when the recipient's next task starts.
+
+    `after` names the sending task: tasks run in parallel, so only a task that depends on it is sure to read it.
+    """
     if recipient == "recovery":
         return "the next failure"
+    before = ancestors([item.task for item in view.tasks]) if after else {}
     for position, item in enumerate(view.tasks):
-        if item.task.role != recipient or position <= after:
+        if item.task.role != recipient:
             continue
-        if sent_at is None or item.status in ("queued", "failed") or any(start >= sent_at for start in item.starts):
+        if after is not None:
+            sure = after in before.get(item.task.id, ())
+        else:
+            sure = sent_at is None or item.status in WAITING or any(start >= sent_at for start in item.starts)
+        if sure:
             return f"#{position + 1} {item.task.id}"
     return None
 
@@ -185,22 +204,25 @@ def render_header(view: RunView) -> Text:
     total = len(view.tasks)
     if view.status == "not started":
         model = view.plan.default_model or "default model"
-        text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model}")
+        text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model} · {view.plan.parallel} at once")
     else:
         filled = round(16 * done / total) if total else 16
         text.append("  " + "█" * filled, "green")
         text.append("░" * (16 - filled), "grey35")
         text.append(f" {done}/{total}", "bold")
-        running = _running(view)
-        if running:
-            text.append(f"   ● {running.task.id} · {running.task.role} · {_duration(view.now - running.starts[-1])}", "yellow")
+        for item in view.tasks:
+            if item.status == "running":
+                text.append(f"   ● {item.task.id} · {item.task.role} · {_duration(view.now - item.starts[-1])}", "yellow")
+            elif item.status == "blocked":
+                text.append(f"   ⊘ {item.task.id} needs: {item.error}", "red")
         finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
         failure = next((event for event in reversed(view.events) if event.get("event") == "task_failed"), {})
+        waiting_on_people = any(item.status == "blocked" for item in view.tasks)
         reason = {
-            "running": ("stopping after this task" if view.stop_requested else "", "bold dark_orange"),
+            "running": ("stopping after the running tasks" if view.stop_requested else "", "bold dark_orange"),
             "completed": (f"finished in {_duration(finished['time'] - view.started_at)}" if finished and view.started_at else "", "green"),
             "failed": (f"{failure.get('task', '')}: {failure.get('detail', '')}", "red"),
-            "blocked": ("no remaining task has its dependencies done", "red"),
+            "blocked": ("s to continue once done" if waiting_on_people else "no remaining task has its dependencies done", "red"),
             "stopped": ("stopped on request · s to continue", "dark_orange"),
             "runner exited": ("the runner process is gone (see .build_wheel/runner.log) · s to continue", "bold red"),
         }.get(view.status, ("", ""))
@@ -258,7 +280,7 @@ def render_project(view: RunView) -> Text:
 
 
 def render_task(view: RunView, task_id: str) -> Text:
-    position, item = next((index, item) for index, item in enumerate(view.tasks) if item.task.id == task_id)
+    item = next(item for item in view.tasks if item.task.id == task_id)
     plan = view.plan
     role = plan.roles[item.task.role]
     runtime = plan.role_runtime.get(item.task.role, {})
@@ -288,23 +310,23 @@ def render_task(view: RunView, task_id: str) -> Text:
     text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
     text.append("\ncan message  ")
     for recipient in role.permissions.contact:
-        where = _reader(view, recipient, after=position)
+        where = _reader(view, recipient, after=item.task.id)
         text.append(recipient, "" if where else "grey42 strike")
-        text.append(f" (read at {where})  " if where else " (never read)  ", "dim" if where else "grey42")
+        text.append(f" (read at {where})  " if where else " (no later task sure to read it)  ", "dim" if where else "grey42")
     if not role.permissions.contact:
         text.append("nobody", "dim")
     inbox = [
         event
         for event in view.events
         if event.get("recipient") == item.task.role
-        and (item.status in ("queued", "failed") or not item.starts or event["time"] <= item.starts[-1])
+        and (item.status in WAITING or not item.starts or event["time"] <= item.starts[-1])
     ]
     text.append(f"\ninbox        {len(inbox)} message{'s' * (len(inbox) != 1)}")
     for event in inbox:
         text.append(f"\n  {event.get('role')}: ", "blue")
         text.append(event.get("body", ""))
     if item.error:
-        text.append(f"\nlast error   {item.error}", "red")
+        text.append(f"\n{'blocked on' if item.status == 'blocked' else 'last error':<13}{item.error}", "red")
     text.append("\n\nPrompt\n", "bold")
     text.append(item.task.prompt)
     return text
@@ -344,7 +366,7 @@ def render_activity(view: RunView, role: str | None = None) -> Text:
 
 
 def initial_selection(view: RunView) -> str:
-    for status in ("running", "failed"):
+    for status in ("running", "blocked", "failed"):
         found = next((item.task.id for item in view.tasks if item.status == status), None)
         if found:
             return found
@@ -370,7 +392,7 @@ class BuildWheelApp(App[None]):
     BINDINGS = [
         ("s", "start", "Start run"),
         ("s", "resume", "Continue run"),
-        ("x", "stop", "Stop after this task"),
+        ("x", "stop", "Stop after the running tasks"),
         ("e", "edit", "Edit plan"),
         ("f", "filter", "Filter to this role"),
         ("q", "leave", "Quit"),
@@ -492,7 +514,7 @@ class BuildWheelApp(App[None]):
             self._launch()
 
     def action_stop(self) -> None:
-        if self._confirmed("stop", "Press x again to stop after the current task"):
+        if self._confirmed("stop", "Press x again to stop after the running tasks"):
             RunStore(self.root).request_stop()
             self.refresh_view()
 

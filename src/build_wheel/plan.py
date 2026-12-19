@@ -5,7 +5,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from .models import Plan, PlanError, Role, run_order
+from .models import Plan, PlanError, Role, ancestors
 
 
 PLAN_DIR = ".build_wheel"
@@ -52,25 +52,30 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         findings.append(("error", "the brief or acceptance checks are still the `init` template"))
     if "recovery" not in plan.roles:
         findings.append(("warning", "no recovery role, so any task failure ends the run"))
-    positions: dict[str, list[int]] = {}
-    for index, task in enumerate(run_order(plan.tasks)):
-        positions.setdefault(task.role, []).append(index)
-    idle = [name for name in plan.roles if name not in positions and name != "recovery"]
+    idle = [name for name in plan.roles if name not in {task.role for task in plan.tasks} and name != "recovery"]
     if idle:
         findings.append(("warning", f"no tasks, so it never runs unless the coordinator adds one: {', '.join(idle)}"))
-    # A role reads its inbox only when one of its tasks starts; recovery runs on failures, at any point.
+    # A role reads its inbox only when one of its tasks starts, and tasks run in parallel, so a message is sure
+    # to be read only by a task that depends on the sender's. Recovery runs on failures, at any point.
+    before = ancestors(plan.tasks)
     edges = [(sender, recipient) for sender, role in plan.roles.items() for recipient in role.permissions.contact]
     dead: dict[str, list[str]] = {}
     for sender, recipient in edges:
         if "recovery" not in (sender, recipient) and not any(
-            later > index for index in positions.get(sender, []) for later in positions.get(recipient, [])
+            sent.role == sender and sent.id in before.get(reader.id, ())
+            for sent in plan.tasks
+            for reader in plan.tasks
+            if reader.role == recipient
         ):
             dead.setdefault(sender, []).append(recipient)
     if dead:
         count = sum(map(len, dead.values()))
         detail = "; ".join(f"{sender} -> {', '.join(recipients)}" for sender, recipients in dead.items())
         findings.append(
-            ("warning", f"{count} of {len(edges)} contact edges can never deliver, because the recipient has no task after the sender's: {detail}")
+            (
+                "warning",
+                f"{count} of {len(edges)} contact edges may never deliver, because no task of the recipient depends on a task of the sender: {detail}",
+            )
         )
     writes = [(name, path) for name, role in plan.roles.items() for path in role.permissions.write if not covers(PLAN_DIR, path)]
     for index, (first, first_path) in enumerate(writes):
@@ -97,7 +102,7 @@ def template_plan() -> dict[str, Any]:
             "brief": "Replace this with the approved project brief.",
             "acceptance": ["Replace this with an observable acceptance check."],
         },
-        "runtime": {"cli": "pi", "model": None, "overrides": {}},
+        "runtime": {"cli": "pi", "model": None, "parallel": 3, "overrides": {}},
         "roles": roles,
         "tasks": [],
     }

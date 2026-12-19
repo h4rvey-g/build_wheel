@@ -94,23 +94,31 @@ checks and runs that plan:
 
 ```bash
 build-wheel check .   # validate and flag plan problems; changes nothing
-build-wheel start .   # start, or continue a stopped, failed, or crashed run
+build-wheel start .   # start, or continue a stopped, failed, blocked, or crashed run
 build-wheel tui .     # review, start, and watch the run
 build-wheel status .  # raw run state as JSON
-build-wheel stop .    # stop after the current task
+build-wheel stop .    # stop after the running tasks finish
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
 A failed task goes to the recovery role, which retries it or stops the run; a
 task that fails three times stops the run, and `start` continues it with fresh
-attempts. `status` reports a run whose runner process died as `runner exited`.
+attempts. Stopping starts no new tasks and lets the running ones finish. A
+worker that needs something only a person can provide (access, credentials, a
+decision) blocks its task with that action instead of failing; tasks that don't
+depend on it keep running, and once you have done it, `start` reruns the task. An agent that prints nothing for two hours is
+stopped as stalled, which counts as a failed attempt. Marker lines the runtime
+drops, such as a message to a role outside the contact list, appear in the
+activity with the reason. `status` reports a run whose runner process died as
+`runner exited`.
 `prepare` and `resume` remain as aliases of `check` and `start`.
 
 `tui` is one screen: the run order on the left, details for the selected row
 on the right, and activity, newest first, at the bottom. The `project` row
-shows the plan check (contact edges that can never deliver, paths two roles can
+shows the plan check (contact edges that may never deliver, paths two roles can
 write, roles that can read `.env`), the acceptance checks, and the brief. A
-task row shows its dependencies, permissions, inbox, last error, and prompt.
+task row shows its dependencies, permissions, inbox, last error or blocker, and
+prompt.
 Messages appear in the activity with the task that will read them, since a role
 reads its inbox only when its next task starts. The footer shows only the keys
 that work in the current state: `s` start or continue, `x` stop, `e` edit the
@@ -125,18 +133,28 @@ Roles are intentionally small:
 
 ```json
 {
-  "prompt": "Implement the backend.",
+  "prompt": "Build sign-in end to end: API, page, and tests.",
   "permissions": {
-    "read": ["contracts"],
-    "write": ["backend"],
-    "contact": ["frontend"]
+    "read": ["docs"],
+    "write": ["server/auth", "web/auth", "tests/auth"],
+    "contact": ["qa"]
   }
 }
 ```
 
 The runtime validates project-relative paths, makes writes readable, and
-rejects contacts that are not present in the plan. It serializes tasks through
-the execution queue while retaining the plan's permission model.
+rejects contacts that are not present in the plan. Tasks whose dependencies are
+done run in parallel, up to `runtime.parallel` (default 3). Tasks of one role
+take turns, since a role is one agent session, and so do tasks of roles whose
+write paths overlap. A message is sure to be read only by a task that depends on
+the sender's task.
+
+Split roles by feature area, never by layer. A backend role and a frontend role
+for one feature can't verify anything until both halves land, and the contract
+between them is guessed before either exists. Give a role every layer of its
+feature; separate roles pay off when they need different permissions, produce
+something checkable on its own, or write separate parts of the project and can
+therefore run in parallel.
 
 ## Development
 

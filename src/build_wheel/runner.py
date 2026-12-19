@@ -2,21 +2,30 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .models import Role, Task
 
 
 MESSAGE_PREFIX = "BUILD_WHEEL_MESSAGE "
-MESSAGE_RE = re.compile(r"^BUILD_WHEEL_MESSAGE (\{.*\})$")
 TASK_PREFIX = "BUILD_WHEEL_TASK "
-TASK_RE = re.compile(r"^BUILD_WHEEL_TASK (\{.*\})$")
+BLOCKED_PREFIX = "BUILD_WHEEL_BLOCKED "
+RECOVERY_PREFIX = "BUILD_WHEEL_RECOVERY "
+# Sized for the longest legitimate silent step (a full test suite, a long answer), not for noticing a hang fast:
+# killing a healthy agent throws its work away, while a late kill only costs waiting.
+IDLE_TIMEOUT = 2 * 60 * 60
+# These CLIs get a per-role --session-id, so earlier task prompts, inbox included, are still in their context.
+# shortcut: assumes the pi session survives between tasks; check for its file if sessions ever get pruned.
+RESUMING_CLIS = ("pi",)
 
 
 @dataclass(frozen=True)
@@ -41,7 +50,6 @@ class AgentResult:
     exit_code: int
     output: str
     error: str
-    messages: tuple[Message, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -90,46 +98,78 @@ def assistant_text(stdout: str) -> str:
     return "\n".join(texts)
 
 
-def parse_messages(output: str, sender: str, allowed: tuple[str, ...]) -> tuple[Message, ...]:
+def marker_values(output: str, prefix: str) -> Iterator[tuple[str, Any]]:
+    """(line, its JSON payload or None when that isn't JSON) for each line that starts with `prefix`."""
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith(prefix):
+            try:
+                yield line, json.loads(line.removeprefix(prefix))
+            except json.JSONDecodeError:
+                yield line, None
+
+
+def parse_messages(output: str, sender: str, allowed: tuple[str, ...]) -> tuple[tuple[Message, ...], tuple[str, ...]]:
+    """Messages to allowed contacts, and why each other message line was dropped."""
     messages: list[Message] = []
-    for line in output.splitlines():
-        match = MESSAGE_RE.match(line.strip())
-        if not match:
-            continue
-        try:
-            value = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            continue
-        recipient = value.get("to")
-        body = value.get("body")
-        if isinstance(recipient, str) and recipient in allowed and isinstance(body, str) and body.strip():
-            messages.append(Message(sender=sender, recipient=recipient, body=body.strip()))
-    return tuple(messages)
+    rejected: list[str] = []
+    for line, value in marker_values(output, MESSAGE_PREFIX):
+        if not isinstance(value, dict):
+            rejected.append(f"not a JSON object: {line}")
+        elif value.get("to") not in allowed:
+            rejected.append(f"{value.get('to')!r} is not an allowed contact {list(allowed)}: {line}")
+        elif not isinstance(value.get("body"), str) or not value["body"].strip():
+            rejected.append(f"empty body: {line}")
+        else:
+            messages.append(Message(sender=sender, recipient=value["to"], body=value["body"].strip()))
+    return tuple(messages), tuple(rejected)
 
 
-def parse_task_requests(output: str, sender: str, allowed_roles: tuple[str, ...], existing_ids: set[str]) -> tuple[Task, ...]:
-    if sender != "coordinator":
-        return ()
+def parse_task_requests(
+    output: str, sender: str, allowed_roles: tuple[str, ...], existing_ids: set[str]
+) -> tuple[tuple[Task, ...], tuple[str, ...]]:
+    """Tasks the coordinator added, and why each other task line was dropped."""
     tasks: list[Task] = []
+    rejected: list[str] = []
     seen = set(existing_ids)
-    for line in output.splitlines():
-        match = TASK_RE.match(line.strip())
-        if not match:
+    for line, value in marker_values(output, TASK_PREFIX):
+        if sender != "coordinator":
+            rejected.append(f"only the coordinator can add tasks: {line}")
             continue
         try:
-            task = Task.from_dict(json.loads(match.group(1)))
-        except (ValueError, TypeError):
+            task = Task.from_dict(value)
+        except (ValueError, TypeError) as exc:
+            rejected.append(f"{exc}: {line}")
             continue
-        # A dependency on a task that doesn't exist could never be met and would block the run.
-        if task.id in seen or task.role not in allowed_roles or not set(task.depends_on) <= seen:
-            continue
-        tasks.append(task)
-        seen.add(task.id)
-    return tuple(tasks)
+        if task.id in seen:
+            rejected.append(f"task id {task.id!r} already exists: {line}")
+        elif task.role not in allowed_roles:
+            rejected.append(f"unknown role {task.role!r}: {line}")
+        elif not set(task.depends_on) <= seen:
+            # A dependency on a task that doesn't exist could never be met and would block the run.
+            rejected.append(f"depends on unknown tasks {sorted(set(task.depends_on) - seen)}: {line}")
+        else:
+            tasks.append(task)
+            seen.add(task.id)
+    return tuple(tasks), tuple(rejected)
 
 
-def prompt_for(request: AgentRequest, role: Role, inbox: list[Message]) -> str:
-    messages = "\n".join(f"- {item.sender}: {item.body}" for item in inbox) or "(empty)"
+def parse_blocked(output: str) -> str | None:
+    """The reason on the first BUILD_WHEEL_BLOCKED line. A malformed one still blocks, with its raw text as the reason."""
+    for line, value in marker_values(output, BLOCKED_PREFIX):
+        reason = value.get("reason") if isinstance(value, dict) else None
+        return reason.strip() if isinstance(reason, str) and reason.strip() else line.removeprefix(BLOCKED_PREFIX)
+    return None
+
+
+def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: list[Message]) -> str:
+    """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh."""
+    def listing(items: list[Message]) -> str:
+        return "\n".join(f"- {item.sender}: {item.body}" for item in items)
+
+    messages = listing(new) or "(none)"
+    if earlier and request.cli not in RESUMING_CLIS:
+        messages += f"\n\nEarlier messages, already read in previous tasks:\n{listing(earlier)}"
     task_instruction = ""
     if request.role_name == "coordinator":
         task_instruction = (
@@ -146,12 +186,16 @@ Allowed project reads: {list(role.permissions.read)}
 Allowed project writes: {list(role.permissions.write)}
 Allowed contacts: {list(role.permissions.contact)}
 
-Private inbox:
+Private inbox, new since your last task:
 {messages}
 
 When you need to contact an allowed role, emit one line exactly in this form:
 {MESSAGE_PREFIX}{{"to":"role-id","body":"short message"}}
 Do not put secrets, credentials, or full private transcripts in messages.
+
+If you cannot finish without something only a person can provide (access, credentials, a decision),
+stop and emit one line exactly in this form. The run pauses until a person does it and continues the run:
+{BLOCKED_PREFIX}{{"reason":"the exact action a person must take"}}
 {task_instruction}"""
 
 
@@ -311,7 +355,8 @@ class SubprocessRunner:
         elif request.cli == "codex":
             command = ["codex", "exec", "--json", prompt]
         elif request.cli == "claude":
-            command = ["claude", "--print", "--output-format", "json", prompt]
+            # stream-json prints as the agent works, which is what the idle watchdog counts as activity
+            command = ["claude", "--print", "--verbose", "--output-format", "stream-json", prompt]
         else:
             command = [request.cli, prompt]
         if request.model and request.cli in {"codex", "claude"}:
@@ -364,12 +409,68 @@ class SubprocessRunner:
         elif request.cli == "claude":
             environment["CLAUDE_CONFIG_DIR"] = str(session_dir)
         try:
-            process = subprocess.run(command, cwd=project_root, env=environment, capture_output=True, text=True)
+            exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT)
         except OSError as exc:
             return AgentResult(127, "", str(exc))
-        output = assistant_text(process.stdout or "")
-        messages = parse_messages(output, request.role_name, role.permissions.contact)
-        return AgentResult(process.returncode, output, (process.stderr or "").strip()[-500:], messages)
+        if exit_code is None:
+            return AgentResult(124, assistant_text(stdout), f"no output for {IDLE_TIMEOUT // 60} minutes, stopped as stalled")
+        return AgentResult(exit_code, assistant_text(stdout), stderr.strip()[-500:])
+
+
+def run_until_idle(command: list[str], cwd: Path, env: dict[str, str], idle_timeout: float) -> tuple[int | None, str, str]:
+    """Run `command` with no time limit, but stop its process group after `idle_timeout` seconds without output.
+
+    Returns (exit code, or None when it was stopped as stalled, stdout, stderr). time.monotonic doesn't advance
+    while the machine sleeps, so a laptop closed overnight doesn't read as a stalled agent.
+    """
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",  # a decode error would kill the pump thread, and the full pipe would then hang the agent
+        process_group=0,
+    )
+    last_output = time.monotonic()
+    stdout: list[str] = []
+    stderr: list[str] = []
+
+    def pump(stream, sink: list[str]) -> None:
+        nonlocal last_output
+        for line in stream:
+            sink.append(line)
+            last_output = time.monotonic()
+
+    pumps = [threading.Thread(target=pump, args=pair, daemon=True) for pair in ((process.stdout, stdout), (process.stderr, stderr))]
+    for thread in pumps:
+        thread.start()
+    stalled = False
+    while process.poll() is None:
+        if time.monotonic() - last_output >= idle_timeout:
+            stalled = True
+            _stop_group(process)
+            break
+        time.sleep(min(1.0, idle_timeout / 10))
+    process.wait()
+    for thread in pumps:
+        thread.join(timeout=5)  # a background child the agent started can hold the pipe open after the agent exits
+    return None if stalled else process.returncode, "".join(stdout), "".join(stderr)
+
+
+def _stop_group(process: subprocess.Popen) -> None:
+    """SIGTERM the agent and its tools so the CLI can save its session, then SIGKILL whatever is left."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # the whole group is already gone
 
 
 class FakeRunner:
@@ -381,12 +482,4 @@ class FakeRunner:
 
     def run(self, request: AgentRequest, role: Role, project_root: Path, runtime_dir: Path) -> AgentResult:
         self.requests.append(request)
-        result = self.results.pop(0) if self.results else AgentResult(0, "", "")
-        if result.output and not result.messages:
-            result = AgentResult(
-                result.exit_code,
-                result.output,
-                result.error,
-                parse_messages(result.output, request.role_name, role.permissions.contact),
-            )
-        return result
+        return self.results.pop(0) if self.results else AgentResult(0, "", "")

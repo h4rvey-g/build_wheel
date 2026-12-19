@@ -16,8 +16,10 @@ decision point.
    or runtime constraints are insufficient to complete the project. Do not ask
    for routine implementation choices.
 3. Propose one combined plan containing the project brief, observable acceptance
-   checks, default coding CLI/model, fixed control roles, project roles, tasks,
-   dependencies, and communication edges.
+   checks, default coding CLI/model, how many tasks may run at once
+   (`runtime.parallel`, default 3), fixed control roles, project roles, tasks,
+   dependencies, and communication edges. Split work as described under
+   Splitting work.
 4. Show every role's prompt, read paths, write paths, and contact list.
 5. Ask the user to approve the plan. Do not start agents before approval.
 
@@ -27,11 +29,11 @@ Every role has exactly this shape:
 
 ```json
 {
-  "prompt": "Role instructions",
+  "prompt": "Build sign-in end to end: API, page, and tests.",
   "permissions": {
-    "read": ["contracts"],
-    "write": ["frontend"],
-    "contact": ["backend"]
+    "read": ["docs"],
+    "write": ["server/auth", "web/auth", "tests/auth"],
+    "contact": ["qa"]
   }
 }
 ```
@@ -43,13 +45,37 @@ The fixed roles are coordinator, recovery, git, and qa, and they use the
 ordinary role shape. Two have runtime behavior: the coordinator is the only role
 that can add tasks (for existing roles), and recovery runs when a task fails to
 choose between retrying it and stopping the run. A task that fails three times
-stops the run. git and qa are presets without special behavior. The coordinator
+stops the run: no new tasks start, and the running ones finish. git and qa are presets without special behavior. The coordinator
 may read project source and run metadata and may write only `.build_wheel/`
 plus explicitly listed project documents.
 
-Tasks run one at a time in dependency order, and a role reads its inbox only
-when one of its tasks starts. Give a role tasks after the points where other
-roles need to reach it.
+Tasks whose dependencies are done run in parallel, up to `runtime.parallel`.
+Tasks of one role take turns, since a role is one agent session, and so do
+tasks of roles whose write paths overlap. A role reads its inbox only when one
+of its tasks starts, so a message is sure to be read only by a task that
+depends on the sender's task. Write every ordering the plan relies on as a
+dependency.
+
+A worker that needs something only a person can provide (access, credentials,
+a decision) blocks its task with the exact action required. Tasks that don't
+depend on it keep running; `start` reruns it once the person has done it. Put
+such stop conditions in the role prompt or acceptance checks.
+
+## Splitting work
+
+Give work its own role only when one of these holds:
+
+- it needs different permissions, for example the only role that may read
+  `.env`;
+- it produces something checkable on its own, such as a data audit, a
+  literature map, or a protocol;
+- it writes a separate part of the project, a feature area with its own paths,
+  so it can run in parallel with the rest.
+
+Never split one feature by layer (backend, frontend, API contract). No layer
+can be verified alone, the contract is guessed before either side exists, and
+the reasoning behind it is lost between agent sessions. Give one role every
+layer of its feature, and one task per step that can be checked.
 
 ## After approval
 
@@ -61,9 +87,9 @@ build-wheel check .
 ```
 
 Fix every `error:` line and rerun. Review `warning:` lines with the user,
-especially contact edges that can never deliver: a role reads its inbox only
-when its next task starts, so a message to a role with no later task is never
-read.
+especially contact edges that may never deliver: a message is sure to be read
+only by a recipient task that depends on the sender's task, so add the
+dependency or drop the edge.
 
 Tell the user to review and start the run themselves:
 
@@ -71,8 +97,8 @@ Tell the user to review and start the run themselves:
 build-wheel tui .
 ```
 
-The other lifecycle commands are `start` (also continues a stopped, failed, or
-crashed run), `status`, and `stop`. Activity logs contain progress and
+The other lifecycle commands are `start` (also continues a stopped, failed,
+blocked, or crashed run), `status`, and `stop`. Activity logs contain progress and
 decisions, not raw conversations.
 
 ## Completion
