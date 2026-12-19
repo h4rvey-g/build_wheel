@@ -23,6 +23,70 @@ For local development, create the project environment with:
 uv sync
 ```
 
+## Bootstrap With An Agent
+
+Use a coding agent to turn a project idea into an approved `build_wheel`
+framework. Start in the project directory with the agent you want to use:
+
+```bash
+mkdir my-project
+cd my-project
+pi       # or: claude, codex
+```
+
+Then ask the agent to use this skill:
+
+```text
+Use the build_wheel skill to bootstrap this project.
+
+Project idea: <describe the project>
+
+Inspect the current directory first. Ask me focused questions until the scope,
+goals, acceptance checks, agent roles, file ownership, communication edges,
+CLI/model choice, and runtime constraints are clear. Do not write application
+code or start workers yet.
+
+Then propose one combined plan showing every role's prompt, read paths, write
+paths, contact list, tasks, and dependencies. Wait for my approval. After I
+approve, write the approved .build_wheel/plan.json and run:
+
+build-wheel prepare .
+
+Do not run build-wheel start until I explicitly start the run.
+```
+
+The agent will ask clarification questions when the idea is incomplete, then
+show the proposed plan. After approval, the project contains the ready-to-run
+framework metadata:
+
+```text
+my-project/
+└── .build_wheel/
+    ├── plan.json
+    ├── state.json
+    └── activity.jsonl
+```
+
+Start and monitor the autonomous run yourself:
+
+```bash
+build-wheel start .
+build-wheel tui .
+```
+
+The TUI can be closed without stopping the run. Reconnect or inspect it later:
+
+```bash
+build-wheel status .
+build-wheel tui .
+build-wheel resume .
+build-wheel stop .
+```
+
+For an existing repository, run the same workflow from its root. Tell the agent
+which directories are allowed to be read or written when the project has
+existing code; unassigned paths should remain outside worker permissions.
+
 On macOS, unrestricted-network runs use the native Seatbelt backend. Plans
 that choose restricted network access use Anthropic Sandbox Runtime (`srt`),
 which must be installed and available on `PATH`. The runtime fails closed when
