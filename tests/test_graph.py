@@ -9,7 +9,7 @@ from build_wheel.activity import RunStore
 from build_wheel.graph import RunEngine
 from build_wheel.models import Plan, run_order
 from build_wheel.plan import template_plan
-from build_wheel.runner import AgentResult, FakeRunner
+from build_wheel.runner import WORKING_RULES, AgentResult, FakeRunner
 
 
 def read_events(root: Path) -> list[dict]:
@@ -121,6 +121,7 @@ class GraphTests(unittest.TestCase):
             RunEngine(root, Plan.from_dict(data), runner, "run1").run()
             self.assertEqual(runner.requests[1].task.id, "recovery-a")
             self.assertIn("failed task 'a'", runner.requests[1].task.prompt)
+            self.assertTrue(all(request.prompt.startswith(WORKING_RULES) for request in runner.requests))  # worker and recovery alike
             self.assertIn(("recovery_retry", "a"), [(event["event"], event["task"]) for event in read_events(root)])
 
     def test_a_task_that_keeps_failing_stops_the_run(self):

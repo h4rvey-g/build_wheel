@@ -1,5 +1,6 @@
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,6 @@ from build_wheel.runner import (
     parse_blocked,
     parse_messages,
     parse_task_requests,
-    prepare_pi_agent_dir,
     prompt_for,
     run_until_idle,
     seatbelt_profile,
@@ -23,39 +23,43 @@ from build_wheel.runner import (
 
 
 class RunnerTests(unittest.TestCase):
-    def test_pi_agent_state_is_copied_without_user_packages(self):
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "home"
-            source = home / ".pi" / "agent"
-            target = home / ".build_wheel" / "role" / "agent"
-            source.mkdir(parents=True)
-            (source / "auth.json").write_text("{}")
-            (source / "models.json").write_text('{"providers": {}}')
-            (source / "models-store.json").write_text('{"openai": {}}')
-            (source / "settings.json").write_text('{"packages": {"private": {}}, "defaultProvider": "openai"}')
-            with patch("build_wheel.runner.Path.home", return_value=home):
-                prepare_pi_agent_dir(target)
-            self.assertEqual((target / "auth.json").read_text(), "{}")
-            self.assertNotIn("packages", (target / "settings.json").read_text())
-            self.assertFalse((target / "auth.json").is_symlink())
-
-    def test_srt_policy_denies_home_and_allows_role_paths(self):
+    def test_srt_policy_denies_the_project_and_allows_role_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             role = Role("work", Permissions.from_dict({"read": ["contracts"], "write": ["src"], "contact": []}))
-            policy = srt_settings(root, role, system_read=(Path.home() / ".build_wheel" / "session",))
-            self.assertIn(str(Path.home().resolve()), policy["filesystem"]["denyRead"])
+            policy = srt_settings(root, role, system_write=(Path.home() / ".pi",))
+            self.assertEqual(policy["filesystem"]["denyRead"], [str(root.resolve())])
             self.assertIn(str((root / "contracts").resolve()), policy["filesystem"]["allowRead"])
             self.assertIn(str((root / "src").resolve()), policy["filesystem"]["allowWrite"])
+            self.assertIn(str((Path.home() / ".pi").resolve()), policy["filesystem"]["allowWrite"])
 
-    def test_unrestricted_mac_profile_allows_network_and_denies_home(self):
+    def test_unrestricted_mac_profile_allows_network_and_denies_only_the_project(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             role = Role("test", Permissions.from_dict({"read": ["contracts"], "write": ["src"], "contact": []}))
             profile = seatbelt_profile(root, role)
             self.assertIn("(allow network*)", profile)
-            self.assertIn(f'(deny file-read* (subpath "{Path.home()}"))', profile)
-            self.assertIn("(deny file-write*)", profile)
+            self.assertIn(f'(deny file-read* file-write* (subpath "{root.resolve()}"))', profile)
+            self.assertNotIn(str(Path.home()), profile.replace(str(root.resolve()), ""))
+
+    @unittest.skipUnless(shutil.which("sandbox-exec"), "macOS Seatbelt is not available")
+    def test_seatbelt_confines_the_project_to_role_paths_and_leaves_the_rest_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "project"
+            (root / "src").mkdir(parents=True)
+            (root / "secret.txt").write_text("hidden")
+            outside = base / "outside.txt"
+            outside.write_text("shared")
+            profile = seatbelt_profile(root, Role("work", Permissions.from_dict({"write": ["src"]})))
+
+            def sandboxed(script: str) -> int:
+                return subprocess.run(["sandbox-exec", "-p", profile, "sh", "-c", script], cwd=base, capture_output=True).returncode
+
+            self.assertEqual(sandboxed(f"cat '{outside}' && echo x >> '{outside}'"), 0)
+            self.assertEqual(sandboxed(f"echo x > '{root}/src/a' && cat '{root}/src/a'"), 0)
+            self.assertNotEqual(sandboxed(f"cat '{root}/secret.txt'"), 0)
+            self.assertNotEqual(sandboxed(f"echo x > '{root}/new.txt'"), 0)
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "macOS Seatbelt is not available")
     def test_subprocess_runner_uses_seatbelt_and_routes_messages(self):

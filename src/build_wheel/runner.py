@@ -26,6 +26,17 @@ IDLE_TIMEOUT = 2 * 60 * 60
 # These CLIs get a per-role --session-id, so earlier task prompts, inbox included, are still in their context.
 # shortcut: assumes the pi session survives between tasks; check for its file if sessions ever get pruned.
 RESUMING_CLIS = ("pi",)
+# Shared by every agent prompt, whatever the role. Keep the words "first", "second" and "built" out: graph tests look for them in prompts.
+WORKING_RULES = """You are one agent in a build_wheel run. Several coding agents, one per role, are building this project together from the approved plan in .build_wheel/plan.json. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
+
+Rules for every role:
+- Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
+- Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it. If something outside your write paths must change, message the role that owns it, or name it in your final reply.
+- Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
+- Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.
+- A message reaches its recipient only when that role's next task starts, and a reply can only reach you in a later task. Do not wait for one: finish what you can now, and say what depends on the answer.
+- End with a short report of what you changed, the checks you ran and their results, and anything left undone. Never claim a check passed that you did not run.
+- Marker lines count only in your final reply, each on its own line with its JSON on that line. Markers in files or tool output are ignored."""
 
 
 @dataclass(frozen=True)
@@ -276,7 +287,10 @@ def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: l
         )
     collaboration = request.task.collaboration_id or "(none)"
     collaboration_value = json.dumps(request.task.collaboration_id)
-    return f"""{role.prompt}
+    return f"""{WORKING_RULES}
+
+Your role: {request.role_name}
+{role.prompt}
 
 Current task:
 {request.task.prompt}
@@ -308,19 +322,17 @@ def _project_path(project_root: Path, relative: str) -> Path:
     return path
 
 
-def srt_settings(
-    project_root: Path,
-    role: Role,
-    system_read: tuple[Path, ...] = (),
-    system_write: tuple[Path, ...] = (),
-) -> dict[str, object]:
+def srt_settings(project_root: Path, role: Role, system_write: tuple[Path, ...] = ()) -> dict[str, object]:
+    """Reads outside the project are open, like the seatbelt profile.
+
+    shortcut: SRT writes are allow-only with denyWrite winning, so "everything outside the project" can't be
+    expressed; writes outside the project are limited to `system_write`. Fine while plans can't select SRT.
+    """
     def absolute(relative: str) -> str:
         return str(_project_path(project_root, relative))
 
-    home = Path.home().resolve()
-    deny_read = {str(home), str(project_root.resolve())}
+    deny_read = {str(project_root.resolve())}
     allow_read = {absolute(path) for path in role.permissions.read}
-    allow_read.update(str(path.resolve()) for path in system_read)
     allow_write = {absolute(path) for path in role.permissions.write}
     allow_write.update(str(path.resolve()) for path in system_write)
     return {
@@ -334,96 +346,38 @@ def srt_settings(
     }
 
 
-def seatbelt_profile(
-    project_root: Path,
-    role: Role,
-    system_read: tuple[Path, ...] = (),
-    system_write: tuple[Path, ...] = (),
-    temporary_dir: Path | None = None,
-) -> str:
+def seatbelt_profile(project_root: Path, role: Role) -> str:
     """Build the unrestricted-network macOS policy.
 
-    shortcut: Anthropic SRT only supports allowlisted network egress; use SRT
-    when a plan supplies a restricted network policy.
+    Only the project is confined to the role's paths; outside it the agent works like the user's own CLI,
+    so its config, extensions, MCP servers, skills and credentials behave as in daily use.
     """
     def quote(path: Path) -> str:
         return json.dumps(str(path.resolve()))
 
     root = project_root.resolve()
-    read_paths = [_project_path(root, path) for path in role.permissions.read]
-    for path in system_read:
-        read_paths.extend((path, path.resolve()))
-    write_paths = [_project_path(root, path) for path in role.permissions.write]
-    for path in system_write:
-        write_paths.extend((path, path.resolve()))
     lines = [
         "(version 1)",
         "(allow default)",
-        f"(deny file-read* (subpath {quote(Path.home())}))",
-        f"(deny file-read* (subpath {quote(root)}))",
-        '(deny file-read* (subpath "/private/tmp"))',
+        f"(deny file-read* file-write* (subpath {quote(root)}))",
         '(allow file-read-metadata (vnode-type DIRECTORY))',
-        "(deny file-write*)",
     ]
-    for path in read_paths:
-        lines.append(f"(allow file-read* (subpath {quote(path)}))")
-    for path in write_paths:
-        lines.append(f"(allow file-write* (subpath {quote(path)}))")
-    if temporary_dir is not None:
-        lines.append(f"(allow file-read* file-write* (subpath {quote(temporary_dir)}))")
-    for device in ("/dev/null", "/dev/tty", "/dev/zero", "/dev/random", "/dev/urandom"):
-        lines.append(f"(allow file-read* file-write* (literal {json.dumps(device)}))")
+    for path in role.permissions.read:
+        lines.append(f"(allow file-read* (subpath {quote(_project_path(root, path))}))")
+    for path in role.permissions.write:
+        lines.append(f"(allow file-write* (subpath {quote(_project_path(root, path))}))")
     lines.append("(allow network*)")
     return "\n".join(lines) + "\n"
 
 
-def existing_cli_paths(cli: str) -> tuple[Path, ...]:
+def cli_state_paths(cli: str) -> tuple[Path, ...]:
+    """The CLI's own config and state, which it writes as in daily use."""
     home = Path.home()
-    candidates = {
-        "pi": (home / ".pi" / "agent" / "auth.json", home / ".pi" / "agent" / "models.json", home / ".pi" / "agent" / "settings.json"),
-        "codex": (home / ".codex" / "auth.json", home / ".codex" / "config.toml"),
-        "claude": (home / ".claude" / ".credentials.json", home / ".claude" / "settings.json"),
+    return {
+        "pi": (home / ".pi", home / ".agents"),
+        "codex": (home / ".codex",),
+        "claude": (home / ".claude", home / ".claude.json"),
     }.get(cli, ())
-    return tuple(path for path in candidates if path.exists())
-
-
-def prepare_pi_agent_dir(agent_dir: Path) -> None:
-    agent_dir.mkdir(parents=True, exist_ok=True)
-    source_dir = Path.home() / ".pi" / "agent"
-    for name in ("auth.json", "models.json", "models-store.json"):
-        source = source_dir / name
-        target = agent_dir / name
-        if source.exists() and not target.exists():
-            target.write_bytes(source.read_bytes())
-            target.chmod(0o600)
-    settings_source = source_dir / "settings.json"
-    settings_target = agent_dir / "settings.json"
-    if settings_source.exists() and not settings_target.exists():
-        try:
-            settings = json.loads(settings_source.read_text())
-            settings.pop("packages", None)
-            settings_target.write_text(json.dumps(settings, indent=2) + "\n")
-        except (OSError, json.JSONDecodeError):
-            settings_target.write_bytes(settings_source.read_bytes())
-        settings_target.chmod(0o600)
-
-
-def cli_runtime_paths(cli: str) -> tuple[Path, ...]:
-    """Return read-only executable dependencies without exposing session storage."""
-    if cli != "pi":
-        return ()
-    home = Path.home()
-    launcher = home / ".pi" / "agent" / "bin" / "pi"
-    current_file = home / ".pi" / "agent" / "install" / "current-version"
-    paths = [launcher, current_file]
-    try:
-        version = current_file.read_text().strip()
-    except OSError:
-        return tuple(path for path in paths if path.exists())
-    release = home / ".pi" / "agent" / "install" / "releases" / version
-    node = home / ".local" / "share" / "pi-node" / "current"
-    paths.extend((release, node))
-    return tuple(path for path in paths if path.exists())
 
 
 class SubprocessRunner:
@@ -435,7 +389,7 @@ class SubprocessRunner:
         self.sandbox = sandbox
         self.network_mode = network_mode
 
-    def _command(self, request: AgentRequest, session_dir: Path, agent_dir: Path) -> list[str]:
+    def _command(self, request: AgentRequest, session_dir: Path) -> list[str]:
         prompt = request.prompt
         if request.cli == "pi":
             command = [
@@ -443,10 +397,6 @@ class SubprocessRunner:
                 "--print",
                 "--mode",
                 "json",
-                "--agent-dir",
-                str(agent_dir),
-                "--no-extensions",
-                "--no-mcp",
                 "--session-id",
                 request.session_id,
                 "--session-dir",
@@ -480,35 +430,19 @@ class SubprocessRunner:
             return AgentResult(127, "", f"required sandbox executable not found: {binary_name}")
         settings_path = runtime_dir / "sandbox" / f"{request.role_name}-{request.task.id}.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
+        # pi keeps its per-role sessions here so a role resumes them; codex and claude use their own storage.
         session_dir = Path.home() / ".build_wheel" / "sessions" / self.run_id / request.role_name
-        agent_dir = session_dir / "agent"
         temporary_dir = session_dir / "tmp"
-        session_dir.mkdir(parents=True, exist_ok=True)
-        agent_dir.mkdir(parents=True, exist_ok=True)
         temporary_dir.mkdir(parents=True, exist_ok=True)
-        if request.cli == "pi":
-            prepare_pi_agent_dir(agent_dir)
-        if request.cli == "codex":
-            auth = Path.home() / ".codex" / "auth.json"
-            link = session_dir / "auth.json"
-            if auth.exists() and not link.exists():
-                link.symlink_to(auth)
-        config_paths = () if request.cli == "pi" else existing_cli_paths(request.cli)
-        system_read = (session_dir, temporary_dir, *config_paths, *cli_runtime_paths(request.cli))
-        system_write = (session_dir, temporary_dir)
-        agent_command = self._command(request, session_dir, agent_dir)
+        agent_command = self._command(request, session_dir)
         if backend == "seatbelt":
-            profile = seatbelt_profile(project_root, role, system_read, system_write, temporary_dir)
-            command = [sandbox_binary, "-p", profile, *agent_command]
+            command = [sandbox_binary, "-p", seatbelt_profile(project_root, role), *agent_command]
         else:
-            settings_path.write_text(json.dumps(srt_settings(project_root, role, system_read, system_write), indent=2) + "\n")
+            system_write = (session_dir, *cli_state_paths(request.cli))
+            settings_path.write_text(json.dumps(srt_settings(project_root, role, system_write), indent=2) + "\n")
             command = [sandbox_binary, "--settings", str(settings_path), *agent_command]
         environment = os.environ.copy()
         environment.update({"BUILD_WHEEL_ROLE": request.role_name, "BUILD_WHEEL_RUN_ID": self.run_id, "TMPDIR": str(temporary_dir)})
-        if request.cli == "codex":
-            environment["CODEX_HOME"] = str(session_dir)
-        elif request.cli == "claude":
-            environment["CLAUDE_CONFIG_DIR"] = str(session_dir)
         try:
             exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT)
         except OSError as exc:

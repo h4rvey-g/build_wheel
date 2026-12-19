@@ -80,7 +80,10 @@ which directories are allowed to be read or written when the project has
 existing code; unassigned paths should remain outside worker permissions.
 
 On macOS, runs use the native Seatbelt backend with unrestricted network
-access. The runner also supports Anthropic Sandbox Runtime (`srt`) for
+access. The sandbox confines only the project to each role's paths; outside the
+project, agents run like your own pi, Claude Code, or Codex, with your config,
+extensions, MCP servers, skills, and logins. They can also read and write
+anything else your user can, including your home directory and CLI config. The runner also supports Anthropic Sandbox Runtime (`srt`) for
 restricted network access, but plans cannot select it yet. The runtime fails
 closed when the selected backend is unavailable. Linux's native backend is not
 wired into v1 yet, so a Linux run fails rather than silently restricting
@@ -124,9 +127,9 @@ Messages appear in the activity with the task that will read them, since a role
 reads its inbox only when its next task starts. The footer shows only the keys
 that work in the current state: `s` start or continue, `x` stop, `e` edit the
 plan, `f` filter activity to the selected role. Starting and stopping take two
-presses. Runner output goes to `.build_wheel/runner.log`. Agent transcripts
-remain in the selected CLI's system-managed session storage, in per-run/per-role
-namespaces.
+presses. Runner output goes to `.build_wheel/runner.log`. pi transcripts go
+to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
+Code and Codex transcripts go to their usual storage.
 
 ## Role model
 
