@@ -5,7 +5,13 @@ explicit prompts, project-root permissions, and directed communication edges.
 
 ## Install
 
-Create the environment with `uv`:
+Install the CLI directly from the public repository with `uv`:
+
+```bash
+uv tool install git+https://github.com/h4rvey-g/build_wheel.git
+```
+
+For local development, create the project environment with:
 
 ```bash
 uv sync
