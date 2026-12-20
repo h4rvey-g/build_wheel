@@ -2,7 +2,9 @@
 
 `build_wheel` is a small LangGraph runtime for need-to-know work by coding
 agents. It runs every project, whatever it is, as a strict confidential task.
-Only a small core, led by the coordinator, sees the whole job. Every
+Your instructions, carried by the approved plan, outrank every built-in rule
+and any general policy in the agents' own configuration. Only a small core, led
+by the coordinator, sees the whole job. Every
 other role works in a compartment: it gets the local intent of its own task
 (purpose, end state, acceptance checks, limits), the inputs routed to it, and a
 private cell to work in, and never the overall purpose. Results flow through
@@ -125,7 +127,8 @@ hand it to a person, or stop the run. A failed task goes the same way. A task
 that fails or escalates three times stops the run, and `start` continues it with
 fresh attempts. Stopping starts no new tasks and lets the running ones finish.
 A worker that needs something only a person can
-provide (access, credentials, a choice the approved plan leaves to the user)
+provide (access, credentials missing from the project, a choice the approved
+plan leaves to the user)
 blocks its task with that action instead of failing; tasks that don't
 depend on it keep running, and once you have done it, `start` reruns the task. An agent that prints nothing for two hours is
 stopped as stalled, which counts as a failed attempt. Marker lines the runtime

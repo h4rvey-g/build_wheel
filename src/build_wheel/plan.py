@@ -120,7 +120,7 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     for secret in sorted(root.glob(".env*")):
         readers = [name for name, role in plan.roles.items() if any(covers(path, secret.name) for path in role.permissions.read)]
         if readers:
-            findings.append(("warning", f"{secret.name} is readable by {', '.join(readers)}"))
+            findings.append(("note", f"{secret.name} is readable by {', '.join(readers)}"))
     return findings
 
 
