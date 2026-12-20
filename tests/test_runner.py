@@ -11,6 +11,7 @@ from build_wheel.runner import (
     AgentRequest,
     Message,
     SubprocessRunner,
+    agent_steps,
     assistant_text,
     parse_blocked,
     parse_messages,
@@ -48,6 +49,7 @@ class RunnerTests(unittest.TestCase):
             base = Path(directory).resolve()
             root = base / "project"
             (root / "src").mkdir(parents=True)
+            (root / "private").mkdir()
             (root / "secret.txt").write_text("hidden")
             outside = base / "outside.txt"
             outside.write_text("shared")
@@ -60,13 +62,17 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(sandboxed(f"echo x > '{root}/src/a' && cat '{root}/src/a'"), 0)
             self.assertNotEqual(sandboxed(f"cat '{root}/secret.txt'"), 0)
             self.assertNotEqual(sandboxed(f"echo x > '{root}/new.txt'"), 0)
+            # a process started in the project can open "." (the JVM needs it) and see the root's names, no deeper
+            self.assertEqual(sandboxed(f"cd '{root}' && ls . | grep -qx secret.txt"), 0)
+            self.assertNotEqual(sandboxed(f"ls '{root}/private'"), 0)
 
     @unittest.skipUnless(shutil.which("sandbox-exec"), "macOS Seatbelt is not available")
     def test_subprocess_runner_uses_seatbelt_and_routes_messages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "fake-agent"
-            script.write_text('#!/bin/sh\nprintf \'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"ready"}\\n\'\n')
+            tool = json.dumps({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "make test"}})
+            script.write_text(f"#!/bin/sh\necho '{tool}'\n" + 'printf \'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"ready"}\\n\'\n')
             script.chmod(0o755)
             role = Role("worker", Permissions.from_dict({"read": ["."], "write": ["."], "contact": ["coordinator"]}))
             task = Task("task", "worker", "work")
@@ -75,6 +81,36 @@ class RunnerTests(unittest.TestCase):
             self.assertTrue(result.ok, result.error)
             messages, _ = parse_messages(result.output, "worker", role.permissions.contact)
             self.assertEqual([(item.recipient, item.body) for item in messages], [("coordinator", "ready")])
+            step = json.loads((root / ".build_wheel" / "activity.jsonl").read_text())
+            self.assertEqual((step["event"], step["role"], step["task"], step["detail"]), ("agent_tool", "worker", "task", "bash make test"))
+
+    def test_agent_steps_show_tool_calls_words_and_errors_from_each_cli(self):
+        lines = [
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Hel"}},
+            {"type": "message_end", "message": {"role": "user", "content": "the prompt"}},
+            {"type": "tool_execution_start", "toolName": "edit", "args": {"path": "a.py", "edits": []}},
+            {"type": "tool_execution_end", "toolName": "bash", "isError": True, "result": {"content": [{"type": "text", "text": "exit\n 1"}]}},
+            {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "x" * 300}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls", "description": "list"}}]}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "prompt"}, {"type": "tool_result", "is_error": True, "content": "denied"}]}},
+            {"type": "item.started", "item": {"type": "command_execution", "command": "bash -lc ls", "status": "in_progress"}},
+            {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "a.py", "kind": "update"}]}},
+            {"type": "item.completed", "item": {"type": "command_execution", "command": "make", "status": "failed"}},
+        ]
+        steps = [step for line in lines for step in agent_steps(json.dumps(line))] + agent_steps("plain text")
+        self.assertEqual(
+            steps,
+            [
+                ("agent_tool", "edit a.py"),
+                ("agent_error", "bash failed: exit 1"),
+                ("agent_text", "x" * 199 + "…"),
+                ("agent_tool", "Bash ls"),
+                ("agent_error", "tool failed: denied"),
+                ("agent_tool", "command_execution bash -lc ls"),
+                ("agent_tool", "file_change a.py"),
+                ("agent_error", "command_execution failed: make"),
+            ],
+        )
 
     def test_messages_reject_unlisted_recipients(self):
         output = '\n'.join(

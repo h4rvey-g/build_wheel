@@ -108,9 +108,11 @@ build-wheel reject .  # keep the results instead, then continue
 `start` runs detached and refuses a plan that `check` reports errors for.
 A failed task goes to the recovery role, which retries it or stops the run; a
 task that fails three times stops the run, and `start` continues it with fresh
-attempts. Stopping starts no new tasks and lets the running ones finish. A
-worker that needs something only a person can provide (access, credentials, a
-decision) blocks its task with that action instead of failing; tasks that don't
+attempts. Stopping starts no new tasks and lets the running ones finish.
+Workers fix and rerun their own failing checks, and message the coordinator when
+the fix belongs to another role. A worker that needs something only a person can
+provide (access, credentials, a choice the approved plan leaves to the user)
+blocks its task with that action instead of failing; tasks that don't
 depend on it keep running, and once you have done it, `start` reruns the task. An agent that prints nothing for two hours is
 stopped as stalled, which counts as a failed attempt. Marker lines the runtime
 drops, such as a message to a role outside the contact list, appear in the

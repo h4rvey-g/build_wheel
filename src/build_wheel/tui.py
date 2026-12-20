@@ -14,7 +14,7 @@ from typing import Any
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import DataTable, Footer, Static
+from textual.widgets import DataTable, Footer, Static, Tree
 
 from .activity import RunStore
 from .cli import LaunchError, decide, launch
@@ -50,6 +50,7 @@ EVENTS = {
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
 }
+STEPS = {"agent_tool": ("›", "cyan"), "agent_text": ("“", ""), "agent_error": ("✗", "red")}  # what an agent does inside a task
 CONFIRM_SECONDS = 3
 ACTIVITY_LINES = 200
 
@@ -459,15 +460,47 @@ def render_task(view: RunView, task_id: str) -> Text:
     return text
 
 
-def render_activity(view: RunView, role: str | None = None) -> Text:
-    if not view.events:
-        return Text("Nothing yet. Press s to start the run." if view.status == "not started" else "No activity yet.", "dim")
+@dataclass
+class ActivityEntry:
+    key: int  # the event's place in the activity log, stable while the log grows
+    line: Text
+    role: str | None = None
+    steps: list[tuple[int, Text]] = field(default_factory=list)  # the agents' steps in this run of the task, newest first
+    live: bool = False  # the current run of a running task
+
+
+def _stamped(moment: float, symbol: str, color: str, line: Text, clock: str = "%H:%M ") -> Text:
+    text = Text(time.strftime(clock, time.localtime(moment)), "dim")
+    text.append(f"{symbol} ", color)
+    return text.append_text(line)
+
+
+def activity_entries(view: RunView, role: str | None = None) -> list[ActivityEntry]:
+    """The activity, newest first. A task's start holds the steps its agents took until its next start."""
     started: dict[str, float] = {}
-    lines = []
-    for event in view.events:
+    entries: list[ActivityEntry] = []
+    groups: dict[str, ActivityEntry] = {}  # task id -> the entry its steps go under
+    for index, event in enumerate(view.events):
         kind = event.get("event", "")
+        task = event.get("task")
+        if kind in STEPS:
+            group = groups.get(task)
+            if group is None:
+                if role and event.get("role") != role:
+                    continue
+                # the coordinator's assignments and recovery run without a task_started
+                # shortcut: all their runs for one task id share this entry; split them if that gets confusing
+                line = Text(f"{event.get('role')} working on {task}", "")
+                group = groups[task] = ActivityEntry(index, _stamped(event.get("time", 0), "▶", "yellow", line), event.get("role"))
+                entries.append(group)
+            symbol, color = STEPS[kind]
+            step = Text(f"{event.get('role')}: " if event.get("role") != group.role else "", "dim")
+            step.append(event.get("detail", ""), "red" if kind == "agent_error" else "")
+            group.steps.insert(0, (index, _stamped(event.get("time", 0), symbol, color, step, "%H:%M:%S ")))
+            continue
         if kind == "task_started":
-            started[event.get("task")] = event.get("time", 0)
+            started[task] = event.get("time", 0)
+            groups.pop(task, None)  # later steps belong to this run, shown or not
         if role and role not in (event.get("role"), event.get("recipient")):
             continue
         if kind == "message_sent":
@@ -482,14 +515,27 @@ def render_activity(view: RunView, role: str | None = None) -> Text:
             line = Text(template.format(**fields), "red" if color == "red" else "")
             if kind == "task_completed" and event.get("task") in started:
                 line.append(f"  {_duration(event['time'] - started[event['task']])}", "dim")
-        lines.append((event.get("time", 0), symbol, color, line))
-    text = Text()
-    for moment, symbol, color, line in reversed(lines[-ACTIVITY_LINES:]):
-        text.append(time.strftime("%H:%M ", time.localtime(moment)), "dim")
-        text.append(f"{symbol} ", color)
-        text.append_text(line)
-        text.append("\n")
-    return text
+        entry = ActivityEntry(index, _stamped(event.get("time", 0), symbol, color, line), event.get("role"))
+        if kind == "task_started":
+            groups[task] = entry
+        entries.append(entry)
+    running = {item.task.id for item in view.tasks if item.status == "running"}
+    for task, group in groups.items():
+        group.live = task in running
+    for entry in entries:
+        if entry.steps:
+            entry.line.append(f"  {len(entry.steps)} step{'s' * (len(entry.steps) != 1)}", "dim")
+    return entries[::-1][:ACTIVITY_LINES]
+
+
+class ActivityTree(Tree[int]):
+    """The activity log; space or a click folds a task open to its agents' steps."""
+
+    ICON_NODE, ICON_NODE_EXPANDED = "▸ ", "▾ "
+
+    def render_label(self, node, base_style, style) -> Text:
+        label = super().render_label(node, base_style, style)
+        return label if node.allow_expand else Text("  ") + label  # keeps the times in one column
 
 
 def initial_selection(view: RunView) -> str:
@@ -508,6 +554,7 @@ class BuildWheelApp(App[None]):
     #tasks { width: auto; max-width: 50%; height: 1fr; }
     #detail { width: 1fr; padding: 0 1; }
     #activity { height: auto; max-height: 12; padding: 0 1; }
+    #activity:focus { max-height: 60%; }
     #tasks, #detail, #activity {
         border: round $primary-darken-1;
         border-title-color: $accent;
@@ -541,16 +588,18 @@ class BuildWheelApp(App[None]):
         self.roles_page = False
         self._armed: tuple[str, float] | None = None
         self._row_keys: list[str] = []
+        self._activity: list[tuple] | None = None  # what the activity tree shows, to rebuild it only on change
 
     def compose(self) -> ComposeResult:
         yield Static(id="status")
         with Horizontal(id="main"):
             yield DataTable(id="tasks", cursor_type="row", show_header=False)
             yield VerticalScroll(Static(id="detail-body"), id="detail")
-        yield VerticalScroll(Static(id="activity-body"), id="activity")
+        yield ActivityTree("activity", id="activity")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one(ActivityTree).show_root = False
         table = self.query_one(DataTable)
         table.border_title = "Run order"
         # role goes last: it's the column to lose when the list is clipped, and the detail pane repeats it
@@ -599,9 +648,34 @@ class BuildWheelApp(App[None]):
         self.query_one("#detail-body", Static).update(body)
         selected_role = self.selected.removeprefix(ROLE_KEY) if is_role else next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None)
         role = selected_role if self.filtering else None
-        activity = self.query_one("#activity")
-        activity.border_title = f"Activity · {role} only (f: show all)" if role else "Activity · newest first"
-        self.query_one("#activity-body", Static).update(render_activity(self.view, role))
+        activity = self.query_one(ActivityTree)
+        activity.border_title = (f"Activity · {role} only (f: show all)" if role else "Activity · newest first") + " · space folds"
+        self._render_activity(activity, role)
+
+    def _render_activity(self, tree: ActivityTree, role: str | None) -> None:
+        """Rebuild the tree when its content changed, keeping what the person folded open and the cursor."""
+        entries = activity_entries(self.view, role)
+        shown = [(entry.key, entry.line, entry.steps) for entry in entries] or [(None, self.view.status, [])]
+        if shown == self._activity:
+            return
+        had_steps = {key for key, _, steps in self._activity or () if steps}
+        expanded = {node.data for node in tree.root.children if node.is_expanded}
+        cursor = tree.cursor_node.data if tree.cursor_node else None
+        tree.clear()
+        nodes = {}
+        for entry in entries:
+            if not entry.steps:
+                nodes[entry.key] = tree.root.add_leaf(entry.line, entry.key)
+                continue
+            # a running task opens by itself when its first step arrives; after that the person decides
+            group = nodes[entry.key] = tree.root.add(entry.line, entry.key, expand=entry.key in expanded or (entry.live and entry.key not in had_steps))
+            for key, step in entry.steps:
+                nodes[key] = group.add_leaf(step, key)
+        if not entries:
+            tree.root.add_leaf(Text("Nothing yet. Press s to start the run." if self.view.status == "not started" else "No activity yet.", "dim"))
+        if cursor in nodes:
+            tree.call_after_refresh(tree.move_cursor, nodes[cursor])
+        self._activity = shown
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         self.selected = event.row_key.value

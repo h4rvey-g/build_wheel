@@ -107,10 +107,27 @@ rejects unknown dependencies and cycles. Coordinator-created subtasks inherit
 the current collaboration when omitted. Collaboration messages are scoped and
 may carry a type, reply reference, and artifact references.
 
-A worker that needs something only a person can provide (access, credentials,
-a decision) blocks its task with the exact action required. Tasks that don't
-depend on it keep running; `start` reruns it once the person has done it. Put
-such stop conditions in the role prompt or acceptance checks.
+## Problems during a task
+
+Workers finish their own tasks. The runtime tells every worker that a failed
+check means: find the cause, fix it within its paths, and rerun the checks
+until they pass. About 98 in 100 problems should end that way. Write failure
+handling in task prompts as fix-and-rerun too; a prompt that says "stop on
+failure" or "ask before retrying" leaves the worker one way to stop, blocking,
+which pauses the task for a person.
+
+When the fix lies in another role's paths, or the plan leaves a judgment call
+open, the worker asks the coordinator for a suggestion: it messages the
+coordinator with the problem and the option it chose, then carries on with that
+option. The coordinator reads it only in a task that depends on the sender's,
+so give such roles a contact edge to the coordinator and the coordinator a task
+that depends on theirs; there it answers, or adds a follow-up task for the role
+that owns the fix.
+
+Blocking covers the remaining 2 in 100: something only a person can provide,
+such as access, credentials, or a choice the approved plan leaves to the user.
+The worker blocks its task with the exact action required. Tasks that don't
+depend on it keep running; `start` reruns it once the person has done it.
 
 ## Splitting work
 

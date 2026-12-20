@@ -8,11 +8,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from .activity import ActivityLog
 from .models import Role, Task
 
 
@@ -34,6 +35,7 @@ WORKING_RULES = """You are one agent in a build_wheel run. Several coding agents
 
 Rules for every role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
+- Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. When the fix lies in another role's paths or the plan leaves a call open, message the coordinator (if it is in your contacts) with the problem and the option you chose, then carry on with that option.
 - Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it. If something outside your write paths must change, message the role that owns it, or name it in your final reply.
 - Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
 - Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.
@@ -115,6 +117,72 @@ def assistant_text(stdout: str) -> str:
                 if isinstance(text, str):
                     texts.append(text)
     return "\n".join(texts)
+
+
+BRIEF_KEYS = ("command", "code", "pattern", "query", "url", "path", "file_path")  # the tool argument that says most
+CODEX_TOOLS = {"command_execution": "command", "mcp_tool_call": "tool", "web_search": "query"}
+
+
+def _brief(value: Any) -> str:
+    """One short line for the activity view."""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        value = next((value[key] for key in BRIEF_KEYS if isinstance(value.get(key), str)), value)
+    text = " ".join((value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)).split())
+    return text if len(text) <= 200 else text[:199] + "…"
+
+
+def _texts(content: Any) -> str:
+    """The text of message or tool-result content: a string or a list of blocks."""
+    if isinstance(content, str):
+        return content
+    blocks = content if isinstance(content, list) else []
+    return "\n".join(block["text"] for block in blocks if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
+
+
+def agent_steps(line: str) -> list[tuple[str, str]]:
+    """(activity event, detail) for what one line of a CLI's JSON output shows the agent doing.
+
+    Tool calls, the agent's own words and errors; streamed deltas, prompts and successful tool output are left out.
+    """
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(record, dict):
+        return []
+    kind, message, item = record.get("type"), record.get("message"), record.get("item")
+    steps: list[tuple[str, str]] = []
+    if kind == "tool_execution_start":  # pi
+        steps.append(("agent_tool", f"{record.get('toolName')} {_brief(record.get('args'))}"))
+    elif kind == "tool_execution_end" and record.get("isError"):  # pi
+        result = record.get("result")
+        steps.append(("agent_error", f"{record.get('toolName')} failed: {_brief(_texts(result.get('content')) if isinstance(result, dict) else result)}"))
+    elif kind == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":  # pi
+        steps.append(("agent_text", _brief(_texts(message.get("content")))))
+        steps.append(("agent_error", _brief(message.get("errorMessage"))))
+    elif kind in ("assistant", "user") and isinstance(message, dict):  # claude stream-json
+        for block in message.get("content") if isinstance(message.get("content"), list) else []:
+            block_type = block.get("type") if isinstance(block, dict) else None
+            if kind == "assistant" and block_type == "text":
+                steps.append(("agent_text", _brief(block.get("text"))))
+            elif kind == "assistant" and block_type == "tool_use":
+                steps.append(("agent_tool", f"{block.get('name')} {_brief(block.get('input'))}"))
+            elif kind == "user" and block_type == "tool_result" and block.get("is_error"):
+                steps.append(("agent_error", f"tool failed: {_brief(_texts(block.get('content')))}"))
+    elif isinstance(item, dict):  # codex exec --json
+        item_type = item.get("type")
+        if kind == "item.started" and item_type in CODEX_TOOLS:
+            steps.append(("agent_tool", f"{item_type} {_brief(item.get(CODEX_TOOLS[item_type]))}"))
+        elif kind == "item.completed" and item_type == "agent_message":
+            steps.append(("agent_text", _brief(item.get("text"))))
+        elif kind == "item.completed" and item_type == "file_change":
+            changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+            steps.append(("agent_tool", "file_change " + ", ".join(str(change.get("path")) for change in changes if isinstance(change, dict))))
+        elif kind == "item.completed" and (item_type == "error" or item.get("status") == "failed"):
+            steps.append(("agent_error", f"{item_type} failed: {_brief(item.get('message') or item.get('command'))}"))
+    return [(event, detail.strip()) for event, detail in steps if detail.strip()]
 
 
 def marker_values(output: str, prefix: str) -> Iterator[tuple[str, Any]]:
@@ -346,7 +414,7 @@ When you need to contact an allowed role, emit one line exactly in this form:
 {MESSAGE_PREFIX}{{"to":"role-id","body":"short message","type":"request|response|review|decision","collaboration_id":{collaboration_value},"in_reply_to":"message-id","artifact_refs":[]}}
 Use the current collaboration id when one is present. Do not put secrets, credentials, or full private transcripts in messages.
 
-If you cannot finish without something only a person can provide (access, credentials, a decision),
+Only if you cannot finish without something only a person can provide (access, credentials, a choice the approved plan leaves to the user),
 stop and emit one line exactly in this form. The run pauses until a person does it and continues the run:
 {BLOCKED_PREFIX}{{"reason":"the exact action a person must take"}}
 {task_instruction}"""
@@ -365,6 +433,8 @@ def srt_settings(project_root: Path, role: Role, system_write: tuple[Path, ...] 
 
     shortcut: SRT writes are allow-only with denyWrite winning, so "everything outside the project" can't be
     expressed; writes outside the project are limited to `system_write`. Fine while plans can't select SRT.
+    shortcut: SRT paths can't open the project root's listing alone, as the seatbelt profile does, so a JVM started
+    in the project may lose its working directory; fix before plans can select SRT.
     """
     def absolute(relative: str) -> str:
         return str(_project_path(project_root, relative))
@@ -399,6 +469,9 @@ def seatbelt_profile(project_root: Path, role: Role) -> str:
         "(allow default)",
         f"(deny file-read* file-write* (subpath {quote(root)}))",
         '(allow file-read-metadata (vnode-type DIRECTORY))',
+        # the root's own entry names, not their contents: without them a process started in the project can't
+        # open ".", so the JVM loses its working directory (Nextflow looked for main.nf in $TMPDIR/hsperfdata_*)
+        f"(allow file-read-data (literal {quote(root)}))",
     ]
     for path in role.permissions.read:
         lines.append(f"(allow file-read* (subpath {quote(_project_path(root, path))}))")
@@ -481,8 +554,14 @@ class SubprocessRunner:
             command = [sandbox_binary, "--settings", str(settings_path), *agent_command]
         environment = os.environ.copy()
         environment.update({"BUILD_WHEEL_ROLE": request.role_name, "BUILD_WHEEL_RUN_ID": self.run_id, "TMPDIR": str(temporary_dir)})
+        activity = ActivityLog(runtime_dir / "activity.jsonl")
+
+        def show_steps(line: str) -> None:
+            for event, detail in agent_steps(line):
+                activity.emit(event, role=request.role_name, task=request.task.id, detail=detail)
+
         try:
-            exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT)
+            exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT, on_line=show_steps)
         except OSError as exc:
             return AgentResult(127, "", str(exc))
         if exit_code is None:
@@ -490,8 +569,12 @@ class SubprocessRunner:
         return AgentResult(exit_code, assistant_text(stdout), stderr.strip()[-500:])
 
 
-def run_until_idle(command: list[str], cwd: Path, env: dict[str, str], idle_timeout: float) -> tuple[int | None, str, str]:
+def run_until_idle(
+    command: list[str], cwd: Path, env: dict[str, str], idle_timeout: float, on_line: Callable[[str], None] | None = None
+) -> tuple[int | None, str, str]:
     """Run `command` with no time limit, but stop its process group after `idle_timeout` seconds without output.
+
+    `on_line` sees each stdout line as it arrives.
 
     Returns (exit code, or None when it was stopped as stalled, stdout, stderr). time.monotonic doesn't advance
     while the machine sleeps, so a laptop closed overnight doesn't read as a stalled agent.
@@ -511,13 +594,18 @@ def run_until_idle(command: list[str], cwd: Path, env: dict[str, str], idle_time
     stdout: list[str] = []
     stderr: list[str] = []
 
-    def pump(stream, sink: list[str]) -> None:
+    def pump(stream, sink: list[str], watcher: Callable[[str], None] | None) -> None:
         nonlocal last_output
         for line in stream:
             sink.append(line)
             last_output = time.monotonic()
+            if watcher:
+                try:
+                    watcher(line)
+                except Exception:
+                    pass  # a stopped pump would leave the pipe full and hang the agent; the view can miss a step
 
-    pumps = [threading.Thread(target=pump, args=pair, daemon=True) for pair in ((process.stdout, stdout), (process.stderr, stderr))]
+    pumps = [threading.Thread(target=pump, args=args, daemon=True) for args in ((process.stdout, stdout, on_line), (process.stderr, stderr, None))]
     for thread in pumps:
         thread.start()
     stalled = False

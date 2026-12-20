@@ -8,7 +8,7 @@ from unittest import mock
 from build_wheel.activity import RunStore
 from build_wheel.models import Plan
 from build_wheel.plan import plan_path, save_plan, template_plan
-from build_wheel.tui import BuildWheelApp, load_view, render_activity, render_header, render_role, render_task, role_rows, task_rows
+from build_wheel.tui import BuildWheelApp, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
 
 
 def make_project(root: Path, state=None, events=(), plan=True) -> None:
@@ -39,6 +39,10 @@ RUNNING = dict(
 )
 
 
+def render_activity(view, role=None) -> str:
+    return "\n".join(entry.line.plain for entry in activity_entries(view, role))
+
+
 def runner(alive: bool):
     return mock.patch.object(RunStore, "runner_alive", return_value=alive)
 
@@ -52,11 +56,31 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view.status, "running")
         self.assertEqual([(item.task.id, item.status) for item in view.tasks], [("build", "done"), ("review", "running"), ("report", "queued")])
         self.assertIn("● review · git · 1m00s", render_header(view).plain)
-        activity = render_activity(view).plain
+        activity = render_activity(view)
         self.assertTrue(activity.split("\n")[0].endswith("git started review"))  # newest first
         self.assertIn("qa → coordinator: built and tested  (read at #3 report)", activity)
-        self.assertNotIn("qa →", render_activity(view, role="git").plain)
+        self.assertNotIn("qa →", render_activity(view, role="git"))
         self.assertIn("qa (no later task sure to read it)", render_task(view, "report").plain)  # no qa task depends on report
+
+    def test_agent_steps_fold_under_the_run_of_their_task(self):
+        steps = [
+            {"time": 11, "event": "agent_tool", "role": "qa", "task": "build", "detail": "bash pytest"},
+            {"time": 23, "event": "agent_text", "role": "git", "task": "review", "detail": "looking"},
+            {"time": 24, "event": "agent_error", "role": "qa", "task": "review", "detail": "bash failed: exit 1"},
+            {"time": 25, "event": "agent_tool", "role": "coordinator", "task": "assign", "detail": "read plan"},
+        ]
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, state=RUNNING["state"], events=[*RUNNING["events"], *steps])
+            view = load_view(root)
+        entries = {entry.line.plain.split(" ", 2)[2]: entry for entry in activity_entries(view)}
+        build, review = entries["qa started build  1 step"], entries["git started review  2 steps"]
+        self.assertEqual([step.plain[9:] for _, step in build.steps], ["› bash pytest"])
+        self.assertEqual([step.plain[9:] for _, step in review.steps], ["✗ qa: bash failed: exit 1", "“ looking"])  # newest first, other roles named
+        self.assertEqual((build.live, review.live), (False, True))
+        self.assertIn("coordinator working on assign  1 step", entries)  # no task_started for the coordinator's own work
+        filtered = activity_entries(view, role="qa")
+        self.assertEqual(filtered[0].line.plain.split(" ", 2)[2], "qa working on review  1 step")  # its reviewer steps, without git's
 
     def test_dead_runner_is_reported_instead_of_running(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -81,7 +105,7 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view.tasks[0].status, "blocked")
         self.assertIn("build needs: log in to CHARLS", render_header(view).plain)
         self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
-        self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view).plain)
+        self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view))
 
     def test_task_detail_shows_collaboration_context(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -171,6 +195,17 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             app = BuildWheelApp(root)
             async with app.run_test(size=(120, 40)) as pilot:
                 self.assertEqual(app.selected, "review")
+                self.assertEqual([node.allow_expand for node in app.query_one("#activity").root.children], [False] * 4)
+                with (root / ".build_wheel" / "activity.jsonl").open("a") as log:
+                    log.write('\n{"time": 23, "event": "agent_tool", "role": "git", "task": "review", "detail": "git diff"}\n')
+                app.refresh_view()
+                group = app.query_one("#activity").root.children[0]
+                self.assertTrue(group.is_expanded)  # the running task opens by itself
+                self.assertIn("git diff", group.children[0].label.plain)
+                app.query_one("#activity").focus()
+                await pilot.press("down", "space")
+                self.assertFalse(app.query_one("#activity").root.children[0].is_expanded)
+                app.query_one("#tasks").focus()
                 self.assertFalse(app.check_action("start", ()))
                 self.assertFalse(app.check_action("edit", ()))
                 await pilot.press("x")
