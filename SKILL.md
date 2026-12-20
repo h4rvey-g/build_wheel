@@ -1,165 +1,216 @@
 ---
 name: build-wheel
-description: Use when a user wants an autonomous multi-agent software project built from a brief, with explicit agent prompts, project-root file permissions, and allowlisted agent communication.
+description: Use when a user wants a project built by autonomous agents from a brief. Runs every project as a strict confidential task, with a small core that alone sees the whole job and compartmented roles that each get only their task, inputs, and paths.
 ---
 
 # build-wheel
 
-Use this skill to prepare an autonomous coding run. The user must approve the
-proposed plan before execution starts; after approval there is no routine human
-decision point.
+Use this skill to prepare an autonomous run in which only the **core** knows the
+whole job. The coordinator, plus any role the user admits to the core, holds
+the brief and the plan; every other role works in a **compartment** and gets
+only the **local intent** of its own task. The user must approve the plan
+before execution starts; after approval there is no routine human decision
+point.
+
+Run every project as a strict confidential task, whatever it is. A brief that
+looks harmless or public gets the same compartments, local intent, and
+core-only integration as a sensitive one. Confidentiality itself is settled;
+the questions to the user are only about what the secret contains.
 
 ## Intake
 
 1. Inspect the target project without changing source files.
-2. Ask focused questions when the brief, goals, acceptance checks, ownership,
-   or runtime constraints are insufficient to complete the project. Do not ask
-   for routine implementation choices.
-3. Propose one combined plan containing the project brief, observable acceptance
-   checks, default coding CLI/model, how many tasks may run at once
-   (`runtime.parallel`, default 3), fixed control roles, project roles, tasks,
-   dependencies, and communication edges. Split work as described under
-   Splitting work.
-4. Show every role's prompt, read paths, write paths, and contact list.
-5. Ask the user to approve the plan. Do not start agents before approval.
+2. Ask focused questions until these are clear: the brief, observable
+   acceptance checks, the secret, who belongs to the core, and runtime
+   constraints. The secret is at least the brief, the overall purpose, and how
+   the parts fit together; ask what else must stay hidden (data, methods,
+   names, results), which elements must never meet in one compartment, and
+   what may leave the project in which form. When the user names nothing more,
+   that default is the secret. Leave routine implementation choices to the
+   agents.
+3. Split the work as described under Splitting work, then propose one combined
+   plan: brief, acceptance checks, default coding CLI/model, how many tasks may
+   run at once (`runtime.parallel`, default 3), roles, tasks with their
+   interfaces, dependencies, and contact edges.
+4. Show every role's prompt, paths, and contacts, every task's inputs and
+   outputs, and name the core roles. Point out where each prompt carries the
+   confidentiality task, as described under Confidentiality in the prompts.
+5. Ask the user to approve the plan. Start agents only after approval.
 
-## Role contract
+## Core and compartments
 
-Every role has exactly this shape:
+A role is core when its read paths cover `.build_wheel` (`"."` or
+`".build_wheel"`): it sees the brief, the plan, every message, and every cell.
+The presets are coordinator, integrator, and qa, all core. The core is the
+coordinator, plus integrator and qa where someone must see the assembled
+whole; every project role is a compartment.
+
+Every other role is a compartment:
 
 ```json
 {
-  "prompt": "Build sign-in end to end: API, page, and tests.",
+  "prompt": "Estimate blood-pressure trajectories from the measurements you are given.",
   "permissions": {
-    "read": ["docs"],
-    "write": ["server/auth", "web/auth", "tests/auth"],
-    "contact": ["qa"]
+    "read": ["reference/codebook"],
+    "write": [],
+    "contact": ["coordinator"]
   }
 }
 ```
 
-Use project-root-relative paths. `write` implies `read`. Contact edges are
-directed and default-deny. Preset roles use the same shape as project roles.
-A role may add `"instances": N` (default 1) when several of its tasks should
-run at once, each in its own agent session.
+- The runtime gives each role a cell, `.build_wheel/cells/<role>/`, readable
+  and writable by its own instances only. Grant project paths only where the
+  task needs them, usually read-only reference. Any compartment path inside
+  `.build_wheel` is a plan error.
+- A role with `"instances": N` is one trusted group sharing its cell: open
+  inside the group, closed to every other compartment. Work that needs
+  back-and-forth belongs inside one role, or goes through the coordinator.
+- Compartments contact only the coordinator.
+- Only core roles write the real project. The integrator takes the
+  compartments' outputs and assembles them.
 
-The fixed roles are coordinator, recovery, git, and qa, and they use the
-ordinary role shape. Two have runtime behavior: the coordinator is the only role
-that can add tasks (for existing roles) and picks the role of tasks that have
-none, and recovery runs when a task fails to
-choose between retrying it and stopping the run. A task that fails three times
-stops the run: no new tasks start, and the running ones finish. git and qa are presets without special behavior. The coordinator
-may read project source and run metadata and may write only `.build_wheel/`
-plus explicitly listed project documents.
+Paths are project-root-relative; `write` implies `read`; contact edges are
+directed and default-deny. Role names and task ids become folder names, so
+they contain no `/`. The coordinator is the only role that adds tasks, picks
+the role of tasks that have none, and decides how failed or escalated tasks go
+on. Tasks whose dependencies are done run in parallel, up to
+`runtime.parallel`; tasks that write a common project path take turns. A role
+reads its inbox only when one of its tasks starts, so a message is sure to be
+read only by a task that depends on the sender's task. Write every ordering the
+plan relies on as a dependency.
 
-Tasks whose dependencies are done run in parallel, up to `runtime.parallel`.
-A role runs at most `instances` tasks at once, and tasks that write a common
-path take turns. A role reads its inbox only when one of its tasks starts, so
-a message is sure to be read only by a task that depends on the sender's task.
-Write every ordering the plan relies on as a dependency.
+## Tasks
 
-## Task options
+A task needs `id` and `prompt`. Write every compartment prompt as local intent:
+the purpose of this part, the end state, how it is checked, and its limits.
+State the outcome, not the method. Give more background where a task needs
+creativity or judgment, and none of the brief.
 
-A task needs `id` and `prompt`; these fields are optional:
+Optional fields:
 
+- `outputs: {"<file>": "<format, units, quality bar>"}`: what the task delivers
+  into `.build_wheel/cells/<role>/out/<task>/`; a missing output fails the
+  task. Write every assumption the consumer relies on into the spec (units,
+  columns, time points, precision, quality bar); unwritten assumptions are
+  where parts fail to fit.
+- `inputs: {"<upstream task>": ["<file>", ...]}`: copied into
+  `.build_wheel/cells/<role>/in/<task>/` before the task starts, without the
+  source's name. Each must be a declared output of a task this one depends on;
+  names across sources must differ. To redact or reshape a result for
+  downstream, put a coordinator task between them that takes the raw output and
+  delivers the reduced one.
 - `role`: omit it to let the coordinator pick the role when the task's
-  dependencies are done. Prefer naming the role, so `check` can verify
-  permissions; omit it only when the right role depends on earlier results.
-- `write`: paths inside the role's `write` that this task alone writes. Give
-  each task of a multi-instance role its own paths (for example
-  `results/<task-id>`), or they take turns.
-- `review: {"by": "<role>", "prompt": "<what to check>"}`: the reviewer checks
-  the work inside the task, and the worker revises until the reviewer passes
-  it. Do not unroll review rounds into separate tasks or cap the number of
-  rounds; put what the reviewer must check in its role prompt or `review.prompt`.
+  dependencies are done. Prefer naming the role, so `check` can verify it.
+- `write`: project paths inside the role's `write` that this task alone
+  writes, so tasks of a multi-instance role run side by side.
+- `review: {"by": "<role>", "prompt": "<what to check>"}`: a role other than
+  the producer verifies the work inside the task; the reviewer reads the
+  deliverables in the out folder, and the worker revises until it passes.
+  Keep the rounds inside one task, uncapped. A compartmented reviewer of
+  several roles' work bridges their compartments; prefer a core reviewer there.
 - `gate: {"may_rerun_from": ["<upstream task>"], "approve": "human" | "auto"}`:
-  the task may send the work back to one of those upstream tasks, which reruns
-  it and everything after it as a new iteration. Use a gate where a verdict can
-  invalidate earlier work, such as a novelty or validity check. Keep `human`
+  the task may send the work back, rerunning that task and everything after
+  it. Compartments that run again see only the gate's `note`. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
-  analysis plan is locked or results are seen; `auto` suits checks made before
-  that point.
-
-Keep one role as the owner of each atomic task. When several roles must
-collaborate on one logical feature, add a `collaborations` entry and put the
-subtasks in the same collaboration with `collaboration_id`:
-
-```json
-{
-  "collaborations": {
-    "feature": {
-      "owner": "coordinator",
-      "participants": ["coordinator", "backend", "qa"],
-      "max_messages": 50
-    }
-  },
-  "tasks": [
-    {"id": "build", "role": "backend", "collaboration_id": "feature"},
-    {"id": "test", "role": "qa", "collaboration_id": "feature", "depends_on": ["build"]}
-  ]
-}
-```
-
-`depends_on` is the execution DAG. A subtask that needs another subtask's
-result must depend on it; independent subtasks can run in parallel. The
-runtime accepts forward references within one coordinator task batch, but
-rejects unknown dependencies and cycles. Coordinator-created subtasks inherit
-the current collaboration when omitted. Collaboration messages are scoped and
-may carry a type, reply reference, and artifact references.
-
-## Problems during a task
-
-Workers finish their own tasks. The runtime tells every worker that a failed
-check means: find the cause, fix it within its paths, and rerun the checks
-until they pass. About 98 in 100 problems should end that way. Write failure
-handling in task prompts as fix-and-rerun too; a prompt that says "stop on
-failure" or "ask before retrying" leaves the worker one way to stop, blocking,
-which pauses the task for a person.
-
-When the fix lies in another role's paths, or the plan leaves a judgment call
-open, the worker asks the coordinator for a suggestion: it messages the
-coordinator with the problem and the option it chose, then carries on with that
-option. The coordinator reads it only in a task that depends on the sender's,
-so give such roles a contact edge to the coordinator and the coordinator a task
-that depends on theirs; there it answers, or adds a follow-up task for the role
-that owns the fix.
-
-Blocking covers the remaining 2 in 100: something only a person can provide,
-such as access, credentials, or a choice the approved plan leaves to the user.
-The worker blocks its task with the exact action required. Tasks that don't
-depend on it keep running; `start` reruns it once the person has done it.
+  analysis plan is locked or results are seen.
 
 ## Splitting work
 
-Give work its own role only when one of these holds:
+Split by knowledge, never by process step. In a chain each role sees its
+neighbours' inputs and outputs, and a few links reveal the whole.
 
-- it needs different permissions, for example the only role that may read
-  `.env`;
-- it produces something checkable on its own, such as a data audit, a
-  literature map, or a protocol;
-- it writes a separate part of the project, a feature area with its own paths,
-  so it can run in parallel with the rest.
+- Give each compartment a piece that carries little meaning on its own, and
+  spread the key elements of the secret over different roles.
+- Keep compartments parallel or one-way dependent. Bring reciprocal work into
+  one role or up to the coordinator.
+- Separate doing from verifying: every deliverable is checked by a role other
+  than its producer (`review`, or qa against the acceptance checks).
+- Where a critical step is uncertain, give it to two compartments in parallel
+  and have a coordinator task compare their outputs.
+- Keep the master map in the plan: every acceptance check covered by a task,
+  every input fed by an output, every output taken by a task.
+- When one coordinator can't integrate everything, add sub-integrators: a
+  compartment whose inputs are one branch's outputs knows that branch only.
 
-Never split one feature by layer (backend, frontend, API contract). No layer
-can be verified alone, the contract is guessed before either side exists, and
-the reasoning behind it is lost between agent sessions. Give one role every
-layer of its feature, and one task per step that can be checked.
+## Confidentiality in the prompts
+
+The plan's prompts carry the confidentiality task and its handling principles
+into the run, each at the level its role may know. The runtime's built-in rules
+already make every role treat its work as strictly confidential: core roles
+hand on only what the reader may know, and compartments keep their material in
+their cell. The prompts add this job's secret and the rules specific to it.
+
+Extend the coordinator's role prompt, keeping the preset's duties, with:
+
+- the confidentiality task: what the secret is, who must not learn it
+  (compartments, outside services), which elements must never meet in one
+  compartment, and what may leave the project in which form;
+- the principles it applies whenever it adds a task, writes a retry note or a
+  message, or routes a result:
+  - split by knowledge, as under Splitting work, so each new task means little
+    on its own;
+  - keep compartments parallel or one-way dependent, and handle reciprocal
+    work itself;
+  - give every task, note, and message local intent only, opening more
+    context one task at a time and only where judgment needs it;
+  - grant new tasks the fewest paths, keep producer and verifier apart, and
+    keep task changes, interfaces, integration, and anything leaving the
+    project with the core;
+  - route results through declared inputs and outputs, redact them in a
+    coordinator task before they go downstream, and write units, formats,
+    timing, and quality bars into every output spec;
+  - keep the master map complete, and answer escalations from it.
+
+Give the other core roles (integrator, qa) the confidentiality task, so they
+know what to withhold from their reports, messages, and commits, and in which
+form the deliverables may leave the project.
+
+Give compartments, in their role and task prompts, the rules their material
+needs and never the secret itself, such as keeping participant-level data out
+of printed output.
+
+## Problems during a task
+
+Workers finish their own tasks: a failed check means find the cause, fix it
+within the task's paths, and rerun the checks until they pass. Write failure
+handling in task prompts as fix-and-rerun too.
+
+A compartment escalates when it lacks context, finds instructions that
+conflict with what it sees, or needs a fix outside its paths. Its task stops
+and the coordinator decides at once: retry with a note (opening exactly the
+context that task needs), add a task for the role that owns the fix and make
+the retry wait for it, hand it to a person, or stop the run. Failed tasks reach
+the coordinator the same way. Three failed or escalated attempts of one task
+stop the run.
+
+Core roles may also message the coordinator with a problem and the option they
+chose, then carry on; the coordinator reads it in its next task that depends on
+theirs.
+
+Blocking is for what only a person can provide, such as access, credentials,
+or a choice the approved plan leaves to the user. The worker blocks its task
+with the exact action required; tasks that don't depend on it keep running, and
+`start` reruns it once the person has done it.
 
 ## After approval
 
-Write the approved combined plan to `.build_wheel/plan.json`, then check it
-without starting anything:
+Write the approved plan to `.build_wheel/plan.json`, then check it without
+starting anything:
 
 ```bash
 build-wheel check .
 ```
 
-Fix every `error:` line and rerun. Review `warning:` lines with the user,
-especially contact edges that may never deliver: a message is sure to be read
-only by a recipient task that depends on the sender's task, so add the
-dependency or drop the edge. For a collaboration warning, add the missing
-contact edges: every member must be able to contact the owner, and each
-subtask's role must be able to contact the roles of subtasks that depend on it.
+Fix every `error:` line and rerun; a coordinator prompt still equal to the
+preset is an error, fixed by writing the confidentiality task into it. Go
+through the `note:` and `warning:` lines with the user:
+
+- the core roles: confirm the user accepts that each of them sees everything;
+- project roles in the core: move them into compartments;
+- messages between compartments: route them through the coordinator;
+- a reviewer that sees several compartments: change the reviewer or accept it;
+- outputs no task takes: add the consumer, or drop the output;
+- contact edges that may never deliver: add the dependency or drop the edge.
 
 Tell the user to review and start the run themselves:
 
@@ -169,10 +220,10 @@ build-wheel tui .
 
 The other lifecycle commands are `start` (also continues a stopped, failed,
 blocked, or crashed run), `status`, `stop`, and `approve` or `reject` for a
-rerun a gate proposed. Activity logs contain progress and
-decisions, not raw conversations.
+rerun a gate proposed. Activity logs contain progress and decisions, not raw
+conversations.
 
 ## Completion
 
-QA decides whether the approved acceptance checks pass. Do not claim completion
-without QA's report.
+QA decides whether the approved acceptance checks pass. Claim completion only
+with QA's report.

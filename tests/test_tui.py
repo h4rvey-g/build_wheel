@@ -15,9 +15,10 @@ def make_project(root: Path, state=None, events=(), plan=True) -> None:
     if plan:
         data = template_plan()
         data["project"] = {"brief": "demo project", "acceptance": ["checks pass"]}
+        data["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
         data["tasks"] = [
             {"id": "build", "role": "qa", "prompt": "build it"},
-            {"id": "review", "role": "git", "prompt": "review it", "depends_on": ["build"]},
+            {"id": "review", "role": "integrator", "prompt": "review it", "depends_on": ["build"]},
             {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["review"]},
         ]
         save_plan(plan_path(root), Plan.from_dict(data))
@@ -34,7 +35,7 @@ RUNNING = dict(
         {"time": 10, "event": "task_started", "role": "qa", "task": "build", "detail": ""},
         {"time": 20, "event": "message_sent", "role": "qa", "task": "build", "to": "coordinator", "detail": "built and tested"},
         {"time": 21, "event": "task_completed", "role": "qa", "task": "build", "detail": ""},
-        {"time": 22, "event": "task_started", "role": "git", "task": "review", "detail": ""},
+        {"time": 22, "event": "task_started", "role": "integrator", "task": "review", "detail": ""},
     ],
 )
 
@@ -55,17 +56,17 @@ class ViewTests(unittest.TestCase):
             view = load_view(root, now=82)
         self.assertEqual(view.status, "running")
         self.assertEqual([(item.task.id, item.status) for item in view.tasks], [("build", "done"), ("review", "running"), ("report", "queued")])
-        self.assertIn("● review · git · 1m00s", render_header(view).plain)
+        self.assertIn("● review · integrator · 1m00s", render_header(view).plain)
         activity = render_activity(view)
-        self.assertTrue(activity.split("\n")[0].endswith("git started review"))  # newest first
+        self.assertTrue(activity.split("\n")[0].endswith("integrator started review"))  # newest first
         self.assertIn("qa → coordinator: built and tested  (read at #3 report)", activity)
-        self.assertNotIn("qa →", render_activity(view, role="git"))
+        self.assertNotIn("qa →", render_activity(view, role="integrator"))
         self.assertIn("qa (no later task sure to read it)", render_task(view, "report").plain)  # no qa task depends on report
 
     def test_agent_steps_fold_under_the_run_of_their_task(self):
         steps = [
             {"time": 11, "event": "agent_tool", "role": "qa", "task": "build", "detail": "bash pytest"},
-            {"time": 23, "event": "agent_text", "role": "git", "task": "review", "detail": "looking"},
+            {"time": 23, "event": "agent_text", "role": "integrator", "task": "review", "detail": "looking"},
             {"time": 24, "event": "agent_error", "role": "qa", "task": "review", "detail": "bash failed: exit 1"},
             {"time": 25, "event": "agent_tool", "role": "coordinator", "task": "assign", "detail": "read plan"},
         ]
@@ -74,13 +75,13 @@ class ViewTests(unittest.TestCase):
             make_project(root, state=RUNNING["state"], events=[*RUNNING["events"], *steps])
             view = load_view(root)
         entries = {entry.line.plain.split(" ", 2)[2]: entry for entry in activity_entries(view)}
-        build, review = entries["qa started build  1 step"], entries["git started review  2 steps"]
+        build, review = entries["qa started build  1 step"], entries["integrator started review  2 steps"]
         self.assertEqual([step.plain[9:] for _, step in build.steps], ["› bash pytest"])
         self.assertEqual([step.plain[9:] for _, step in review.steps], ["✗ qa: bash failed: exit 1", "“ looking"])  # newest first, other roles named
         self.assertEqual((build.live, review.live), (False, True))
         self.assertIn("coordinator working on assign  1 step", entries)  # no task_started for the coordinator's own work
         filtered = activity_entries(view, role="qa")
-        self.assertEqual(filtered[0].line.plain.split(" ", 2)[2], "qa working on review  1 step")  # its reviewer steps, without git's
+        self.assertEqual(filtered[0].line.plain.split(" ", 2)[2], "qa working on review  1 step")  # its reviewer steps, without the integrator's
 
     def test_dead_runner_is_reported_instead_of_running(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -107,23 +108,21 @@ class ViewTests(unittest.TestCase):
         self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
         self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view))
 
-    def test_task_detail_shows_collaboration_context(self):
+    def test_task_detail_shows_its_interface(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
             root = Path(directory)
             data = template_plan()
             data["project"] = {"brief": "demo", "acceptance": ["checks pass"]}
-            data["collaborations"] = {
-                "auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}
-            }
             data["tasks"] = [
-                {"id": "build", "role": "qa", "prompt": "build", "collaboration_id": "auth"},
-                {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["build"], "collaboration_id": "auth"},
+                {"id": "build", "role": "qa", "prompt": "build", "outputs": {"table.csv": "one row per site, mmHg"}},
+                {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["build"], "inputs": {"build": ["table.csv"]}},
             ]
             save_plan(plan_path(root), Plan.from_dict(data))
             view = load_view(root)
+        self.assertIn("delivers     table.csv: one row per site, mmHg", render_task(view, "build").plain)
         detail = render_task(view, "report").plain
-        self.assertIn("collaboration auth", detail)
         self.assertIn("needs        ○ build", detail)
+        self.assertIn("takes        table.csv from build", detail)
 
     def test_roles_page_shows_instances_reviews_gates_and_unassigned_work(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
@@ -197,7 +196,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.selected, "review")
                 self.assertEqual([node.allow_expand for node in app.query_one("#activity").root.children], [False] * 4)
                 with (root / ".build_wheel" / "activity.jsonl").open("a") as log:
-                    log.write('\n{"time": 23, "event": "agent_tool", "role": "git", "task": "review", "detail": "git diff"}\n')
+                    log.write('\n{"time": 23, "event": "agent_tool", "role": "integrator", "task": "review", "detail": "git diff"}\n')
                 app.refresh_view()
                 group = app.query_one("#activity").root.children[0]
                 self.assertTrue(group.is_expanded)  # the running task opens by itself

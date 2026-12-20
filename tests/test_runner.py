@@ -149,19 +149,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("depends on unknown tasks ['missing']", parse_task_requests(line, "coordinator", ("qa",), set())[1][0])
         self.assertIn("only the coordinator", parse_task_requests(line, "qa", ("qa",), set())[1][0])
 
-    def test_messages_preserve_collaboration_metadata_and_reject_cross_collaboration(self):
-        output = "\n".join(
-            [
-                'BUILD_WHEEL_MESSAGE {"to":"backend","body":"review this","type":"review","collaboration_id":"auth","in_reply_to":"m1","artifact_refs":["api.json"]}',
-                'BUILD_WHEEL_MESSAGE {"to":"backend","body":"wrong","collaboration_id":"other"}',
-            ]
-        )
-        messages, rejected = parse_messages(output, "frontend", ("backend",), collaboration_id="auth")
-        self.assertEqual(
-            messages,
-            (Message("frontend", "backend", "review this", "review", "auth", "m1", ("api.json",)),),
-        )
-        self.assertIn("does not match 'auth'", rejected[0])
+    def test_messages_keep_their_metadata(self):
+        output = 'BUILD_WHEEL_MESSAGE {"to":"backend","body":"review this","type":"review","in_reply_to":"m1","artifact_refs":["api.json"]}'
+        messages, rejected = parse_messages(output, "frontend", ("backend",))
+        self.assertEqual(messages, (Message("frontend", "backend", "review this", "review", "m1", ("api.json",)),))
+        self.assertEqual(rejected, ())
 
     def test_dynamic_task_batch_allows_forward_dependencies_but_rejects_cycles(self):
         output = "\n".join(

@@ -51,63 +51,73 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(PlanError, "cycle"):
             Plan.from_dict(data)
 
-    def test_collaboration_scopes_tasks_to_participant_roles_and_round_trips(self):
+    def test_inputs_must_name_declared_outputs_upstream_and_round_trip(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        data["collaborations"] = {
-            "auth": {"owner": "coordinator", "participants": ["coordinator", "qa"], "max_messages": 4}
-        }
+        data["roles"]["survey"] = {"prompt": "survey", "permissions": {"read": ["docs"]}}
         data["tasks"] = [
-            {"id": "build", "role": "qa", "prompt": "build", "collaboration_id": "auth"},
-            {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["build"], "collaboration_id": "auth"},
+            {"id": "a", "role": "survey", "prompt": "a", "outputs": {"t.csv": "one row per study", "notes/": "free text"}},
+            {"id": "b", "role": "survey", "prompt": "b", "outputs": {"t.csv": "other"}},
+            {"id": "c", "role": "integrator", "prompt": "c", "depends_on": ["a", "b"], "inputs": {"a": ["t.csv", "notes"]}},
         ]
         plan = Plan.from_dict(data)
-        self.assertEqual(plan.collaborations["auth"].max_messages, 4)
-        self.assertEqual(plan.tasks[1].collaboration_id, "auth")
+        self.assertEqual(plan.tasks[0].outputs, {"t.csv": "one row per study", "notes": "free text"})
         self.assertEqual(Plan.from_dict(plan.to_dict()).to_dict(), plan.to_dict())
+        for change, problem in (
+            (lambda tasks: tasks[2].update(depends_on=["b"]), "doesn't depend on"),
+            (lambda tasks: tasks[2].update(inputs={"a": ["x.csv"]}), "doesn't declare them"),
+            (lambda tasks: tasks[2].update(inputs={"a": ["t.csv"], "b": ["t.csv"]}), "two inputs named 't.csv'"),
+            (lambda tasks: tasks[0].update(id="a/b"), "without '/'"),
+        ):
+            broken = copy.deepcopy(data)
+            change(broken["tasks"])
+            with self.assertRaisesRegex(PlanError, problem):
+                Plan.from_dict(broken)
+        broken = copy.deepcopy(data)
+        broken["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator"]}}
+        with self.assertRaisesRegex(PlanError, "collaborations are gone"):
+            Plan.from_dict(broken)
 
-    def test_collaboration_rejects_a_non_participant_task_role(self):
+    def test_check_guards_the_compartments(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}}
-        data["tasks"] = [{"id": "build", "role": "git", "prompt": "build", "collaboration_id": "auth"}]
-        with self.assertRaisesRegex(PlanError, "not a participant"):
-            Plan.from_dict(data)
-
-    def test_check_warns_when_collaboration_members_cannot_report_or_hand_off(self):
-        data = template_plan()
-        data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "git", "qa"]}}
+        data["roles"]["lab"] = {"prompt": "lab", "permissions": {"read": ["docs"], "contact": ["coordinator", "field"]}}
+        data["roles"]["field"] = {"prompt": "field", "permissions": {"read": [".build_wheel/plan.json"]}}
+        data["roles"]["writer"] = {"prompt": "write", "permissions": {"read": ["."]}}
         data["tasks"] = [
-            {"id": "build", "role": "git", "prompt": "x", "collaboration_id": "auth"},
-            {"id": "test", "role": "qa", "prompt": "y", "depends_on": ["build"], "collaboration_id": "auth"},
+            {"id": "measure", "role": "lab", "prompt": "x", "outputs": {"m.csv": "mmHg"}, "review": {"by": "field"}},
+            {"id": "survey", "role": "integrator", "prompt": "y", "review": {"by": "field"}},
         ]
-        reached = "\n".join(message for _, message in check_plan(Plan.from_dict(data), Path(".")))
-        self.assertNotIn("collaboration auth", reached)  # the template lets every role contact every other
-        data["roles"]["git"]["permissions"]["contact"] = ["coordinator"]  # can report, can't hand off to qa
-        data["roles"]["qa"]["permissions"]["contact"] = []  # can't report to the owner
         findings = check_plan(Plan.from_dict(data), Path("."))
-        warning = next(message for level, message in findings if "collaboration auth" in message and level == "warning")
-        self.assertIn("git -> qa; qa -> coordinator", warning)
+        self.assertIn(("note", "core roles, which see the brief, the whole plan and every cell: coordinator, integrator, qa, writer"), findings)
+        self.assertIn(("warning", "project roles in the core, which see the whole job: writer; move them into compartments"), findings)
+        self.assertIn(("error", "field isn't core but can reach run metadata (.build_wheel/plan.json); give it all of .build_wheel or none of it"), findings)
+        messages = "\n".join(message for _, message in findings)
+        self.assertIn("pass between compartments without the core seeing them: lab -> field", messages)
+        self.assertIn("field reviews work of integrator, lab, so it sees more than one compartment", messages)
+        self.assertIn("reach only core roles: measure/m.csv", messages)
 
     def test_check_finds_template_dead_edges_shared_writes_and_secret_readers(self):
         data = template_plan()
-        self.assertIn("error", [level for level, _ in check_plan(Plan.from_dict(data), Path("."))])
+        errors = [message for level, message in check_plan(Plan.from_dict(data), Path(".")) if level == "error"]
+        self.assertEqual(len(errors), 2)  # the template brief, and a coordinator without this job's secret
+        self.assertIn("coordinator prompt is still the preset", errors[1])
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
         data["roles"]["qa"]["permissions"]["write"] = ["src"]
-        data["roles"]["git"]["permissions"]["write"] = ["src/app"]
-        # qa's task depends on git's, so git can reach qa, but no git task is sure to read what qa sends
-        data["tasks"] = [{"id": "one", "role": "git", "prompt": "x"}, {"id": "two", "role": "qa", "prompt": "y", "depends_on": ["one"]}]
+        data["roles"]["integrator"]["permissions"]["write"] = ["src/app"]
+        # qa's task depends on the integrator's, so it can reach qa, but no integrator task is sure to read what qa sends
+        data["tasks"] = [{"id": "one", "role": "integrator", "prompt": "x"}, {"id": "two", "role": "qa", "prompt": "y", "depends_on": ["one"]}]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text("")
             findings = check_plan(Plan.from_dict(data), root)
         messages = "\n".join(message for _, message in findings)
         self.assertNotIn("error", [level for level, _ in findings])
-        self.assertIn("git -> coordinator, git; qa -> coordinator, git, qa", messages)
-        self.assertIn("never runs unless the coordinator adds one: coordinator", messages)
-        self.assertIn("two roles can write src/app: git (src/app), qa (src)", messages)
-        self.assertIn(".env is readable by coordinator, git, qa", messages)
+        self.assertIn("integrator -> coordinator, integrator; qa -> coordinator, integrator, qa", messages)
+        self.assertNotIn("never runs", messages)  # the coordinator decides on failures and escalations
+        self.assertIn("two roles can write src/app: integrator (src/app), qa (src)", messages)
+        self.assertIn(".env is readable by coordinator, integrator, qa", messages)
 
     def test_instances_task_writes_reviews_gates_and_unassigned_tasks_round_trip_and_are_checked(self):
         data = template_plan()

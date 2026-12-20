@@ -1,7 +1,13 @@
 # build_wheel
 
-`build_wheel` is a small LangGraph runtime for running coding agents with
-explicit prompts, project-root permissions, and directed communication edges.
+`build_wheel` is a small LangGraph runtime for need-to-know work by coding
+agents. It runs every project, whatever it is, as a strict confidential task.
+Only a small core, led by the coordinator, sees the whole job. Every
+other role works in a compartment: it gets the local intent of its own task
+(purpose, end state, acceptance checks, limits), the inputs routed to it, and a
+private cell to work in, and never the overall purpose. Results flow through
+the core along declared interfaces, and the core's master map and independent
+reviews keep the whole complete.
 
 ## Install
 
@@ -42,12 +48,13 @@ Use the build-wheel skill to bootstrap this project.
 Project idea: <describe the project>
 
 Inspect the current directory first. Ask me focused questions until the scope,
-goals, acceptance checks, agent roles, file ownership, communication edges,
-CLI/model choice, and runtime constraints are clear. Do not write application
-code or start workers yet.
+goals, acceptance checks, what the compartments must not learn, who belongs to
+the core, CLI/model choice, and runtime constraints are clear. Do not write
+application code or start workers yet.
 
-Then propose one combined plan showing every role's prompt, read paths, write
-paths, contact list, tasks, and dependencies. Wait for my approval. After I
+Then propose one combined plan showing every role's prompt, paths, contact
+list, and every task's dependencies, inputs, and outputs, and name the core
+roles. Wait for my approval. After I
 approve, write the approved .build_wheel/plan.json and run:
 
 build-wheel check .
@@ -83,7 +90,11 @@ On macOS, runs use the native Seatbelt backend with unrestricted network
 access. The sandbox confines only the project to each role's paths; outside the
 project, agents run like your own pi, Claude Code, or Codex, with your config,
 extensions, MCP servers, skills, and logins. They can also read and write
-anything else your user can, including your home directory and CLI config. The runner also supports Anthropic Sandbox Runtime (`srt`) for
+anything else your user can, including your home directory and CLI config.
+So compartments are closed inside the project only: an agent that goes looking
+could still read another role's transcripts (pi sessions under
+`~/.build_wheel/sessions`, Claude Code and Codex history), and every
+compartment's prompts reach the same model provider. The runner also supports Anthropic Sandbox Runtime (`srt`) for
 restricted network access, but plans cannot select it yet. The runtime fails
 closed when the selected backend is unavailable. Linux's native backend is not
 wired into v1 yet, so a Linux run fails rather than silently restricting
@@ -106,11 +117,14 @@ build-wheel reject .  # keep the results instead, then continue
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
-A failed task goes to the recovery role, which retries it or stops the run; a
-task that fails three times stops the run, and `start` continues it with fresh
-attempts. Stopping starts no new tasks and lets the running ones finish.
-Workers fix and rerun their own failing checks, and message the coordinator when
-the fix belongs to another role. A worker that needs something only a person can
+Workers fix and rerun their own failing checks. A compartment that lacks
+context, finds conflicting instructions, or needs a fix outside its paths
+escalates instead of guessing: its task stops and the coordinator decides at
+once to retry it with a note, add a fix task and make the retry wait for it,
+hand it to a person, or stop the run. A failed task goes the same way. A task
+that fails or escalates three times stops the run, and `start` continues it with
+fresh attempts. Stopping starts no new tasks and lets the running ones finish.
+A worker that needs something only a person can
 provide (access, credentials, a choice the approved plan leaves to the user)
 blocks its task with that action instead of failing; tasks that don't
 depend on it keep running, and once you have done it, `start` reruns the task. An agent that prints nothing for two hours is
@@ -123,13 +137,15 @@ activity with the reason. `status` reports a run whose runner process died as
 `tui` is one screen: the run order on the left, details for the selected row
 on the right, and activity, newest first, at the bottom. `r` switches the left
 side between the run order and the roles: each role's working instances, paths,
-who it messages and hears from, its collaborations, the reviews it does or gets,
+who it messages and hears from, the reviews it does or gets,
 the work it may send back, and its tasks. The `project` row
-shows the plan check (contact edges that may never deliver, collaboration
-members that can't reach each other, paths two roles can write, roles that can
-read `.env`), the acceptance checks, and the brief. A
-task row shows its dependencies, permissions, inbox, last error or blocker, and
-prompt.
+shows the plan check (the core roles, project roles in the core, a coordinator
+prompt that still lacks this job's confidentiality task, compartments that can
+reach run metadata or message each other, reviewers that see more than one compartment, outputs no
+task takes, contact edges that may never deliver, paths two roles can write,
+roles that can read `.env`), the acceptance checks, and the brief. A task row
+shows its dependencies, inputs and outputs, permissions, inbox, last error or
+blocker, and prompt.
 Messages appear in the activity with the task that will read them, since a role
 reads its inbox only when its next task starts. The footer shows only the keys
 that work in the current state: `s` start or continue, `x` stop, `a` approve or
@@ -138,101 +154,90 @@ selected role. Starting, stopping, and deciding take two presses. Runner output 
 to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
 Code and Codex transcripts go to their usual storage.
 
-## Role model
+## Core and compartments
 
-Roles are intentionally small:
+A role is **core** when its read paths cover `.build_wheel` (`"."` or
+`".build_wheel"`): it sees the brief, the plan, every message, and every cell.
+The presets `coordinator`, `integrator`, and `qa` are core. Keep the core small;
+`check` lists it so you can confirm it.
+
+Every other role is a **compartment**:
 
 ```json
 {
-  "prompt": "Build sign-in end to end: API, page, and tests.",
+  "prompt": "Estimate blood-pressure trajectories from the measurements you are given.",
   "permissions": {
-    "read": ["docs"],
-    "write": ["server/auth", "web/auth", "tests/auth"],
-    "contact": ["qa"]
+    "read": ["reference/codebook"],
+    "write": [],
+    "contact": ["coordinator"]
   }
 }
 ```
 
+The runtime gives each role a cell, `.build_wheel/cells/<role>/`, that only its
+own instances can read and write, and grants project paths only as listed,
+usually read-only reference. A compartment's prompt starts with rules that keep
+it inside its task and tell it to escalate rather than ask around; it never
+sees the brief or `plan.json`. A role with `instances` > 1 is one trusted group
+sharing a cell: open inside, closed to every other compartment. Only core roles
+write the real project; the integrator assembles the compartments' outputs.
+
 The runtime validates project-relative paths, makes writes readable, and
 rejects contacts that are not present in the plan. Tasks whose dependencies are
-done run in parallel, up to `runtime.parallel` (default 3). Each role has
-`instances` agent sessions (default 1), so that many of its tasks can run at
-once; tasks that write a common path take turns. A message is sure to be read
-only by a task that depends on the sender's task.
+done run in parallel, up to `runtime.parallel` (default 3); tasks that write a
+common project path take turns. A message is sure to be read only by a task
+that depends on the sender's task.
 
 ## Task options
 
-A task needs an `id` and a `prompt`. The rest is optional and composes freely:
+A task needs an `id` and a `prompt`. Write a compartment's prompt as local
+intent: the purpose of its part, the end state, how it is checked, and its
+limits. The rest is optional and composes freely:
 
 ```json
 {
-  "id": "draw",
-  "role": "analyst",
-  "prompt": "Plot the primary comparison from the frozen tables.",
-  "depends_on": ["analyze"],
-  "write": ["reports/figures/primary"],
-  "review": {"by": "figure-audit", "prompt": "Check the exported PDFs at print size."},
-  "gate": {"may_rerun_from": ["lock"], "approve": "human"}
+  "id": "trajectories",
+  "role": "stats",
+  "prompt": "Fit per-participant trajectories ...",
+  "depends_on": ["measure"],
+  "inputs": {"measure": ["bp.csv"]},
+  "outputs": {"slopes.csv": "one row per participant: id, slope in mmHg/year, SE"},
+  "review": {"by": "audit", "prompt": "Recompute three slopes by hand."},
+  "gate": {"may_rerun_from": ["measure"], "approve": "human"}
 }
 ```
 
+- `outputs`: each file the task delivers into
+  `.build_wheel/cells/<role>/out/<task>/`, with its format, units, and quality
+  bar. A missing output fails the task. Write every assumption the consumer
+  relies on into the spec; unwritten assumptions are where parts fail to fit.
+- `inputs`: outputs of upstream tasks this task gets. The runtime copies them
+  into `.build_wheel/cells/<role>/in/<task>/` before it starts, without saying
+  where they came from. Each must be a declared output of a task this one
+  depends on, and names must not collide. To redact or reshape a result for
+  downstream, put a coordinator task in between.
 - `role`: who does it. Leave it out and the coordinator picks a role once the
   task's dependencies are done; `check` can't verify that task's permissions.
-- `write`: the task's own write paths, inside its role's. The sandbox and the
-  scheduler use them instead of the role's, so tasks of one role that write
-  different paths run side by side on separate instances.
-- `review`: another role reviews the work inside the task. The worker and the
-  reviewer take turns until the reviewer emits a pass, with no limit on rounds;
-  the worker revises in its own session, and tasks that depend on this one wait
-  for the pass. Other tasks keep running meanwhile.
+- `write`: the task's own project write paths, inside its role's, so tasks of
+  one role that write different paths run side by side on separate instances.
+- `review`: another role verifies the work inside the task. The reviewer reads
+  the deliverables in the out folder; the worker revises in its own session
+  until the reviewer passes it, with no limit on rounds. Tasks that depend on
+  this one wait for the pass.
 - `gate`: the task may send the work back to an upstream task. That task and
-  everything after it run again as the next iteration; results are kept, and
-  later prompts say what was superseded and why. With `"approve": "human"`
-  (the default) the run waits for `approve` or `reject`; `"auto"` applies it at
-  once. Use human approval wherever redoing work could bias the result, such as
-  after an analysis protocol is locked.
+  everything after it run again as the next iteration; superseded outputs are
+  moved to `out/<task>.before-iteration-<n>`. Compartments that run again see
+  only the gate's `note`, not which gate objected or why. With
+  `"approve": "human"` (the default) the run waits for `approve` or `reject`;
+  `"auto"` applies it at once. Use human approval wherever redoing work could
+  bias the result, such as after an analysis protocol is locked.
 
-Split roles by feature area, never by layer. A backend role and a frontend role
-for one feature can't verify anything until both halves land, and the contract
-between them is guessed before either exists. Give a role every layer of its
-feature; separate roles pay off when they need different permissions, produce
-something checkable on its own, or write separate parts of the project and can
-therefore run in parallel.
-
-## Collaborations
-
-Keep one owner per atomic task. When one logical feature needs several roles, group its tasks in a collaboration:
-
-```json
-{
-  "collaborations": {
-    "auth-feature": {
-      "owner": "coordinator",
-      "participants": ["coordinator", "backend", "frontend", "qa"],
-      "max_messages": 50
-    }
-  },
-  "tasks": [
-    {
-      "id": "backend",
-      "role": "backend",
-      "collaboration_id": "auth-feature",
-      "prompt": "Implement the API"
-    },
-    {
-      "id": "integration",
-      "role": "qa",
-      "collaboration_id": "auth-feature",
-      "depends_on": ["backend"],
-      "prompt": "Run the integration checks"
-    }
-  ]
-}
-```
-
-`depends_on` remains the execution dependency graph. A task starts only after every listed task succeeds, so use it whenever one subtask needs another subtask's result. Independent subtasks can run in parallel. A task's role must be a participant in its collaboration. Collaboration messages are scoped and can include `type`, `in_reply_to`, and `artifact_refs`; the runtime rejects messages sent outside the collaboration. `check` warns when a member can't contact the collaboration owner, or when a task's role can't contact the role of a task in the same collaboration that depends on it.
-
-Coordinator-created tasks inherit the current collaboration when no `collaboration_id` is specified. A batch may refer to a task declared later in the same output, but unknown dependencies and dependency cycles are rejected.
+Split work by knowledge, never by process step. A chain of steps lets each
+role see its neighbours' inputs and outputs, and a few links reveal the whole.
+Give each compartment a piece that means little on its own, spread the key
+elements of the secret over different roles, keep compartments parallel or
+one-way dependent, and bring work that needs back-and-forth into one role or
+the coordinator.
 
 ## Development
 

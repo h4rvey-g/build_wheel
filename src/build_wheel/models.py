@@ -10,6 +10,29 @@ class PlanError(ValueError):
     """Raised when a build_wheel plan is invalid."""
 
 
+PLAN_DIR = ".build_wheel"  # the plan, run state, messages and every cell: whoever reads it sees the whole job
+
+
+def cell(role_name: str) -> str:
+    """A role's compartment: its own workspace, shared only by its instances."""
+    return f"{PLAN_DIR}/cells/{role_name}"
+
+
+def in_dir(role_name: str, task_id: str) -> str:
+    return f"{cell(role_name)}/in/{task_id}"
+
+
+def out_dir(role_name: str, task_id: str) -> str:
+    return f"{cell(role_name)}/out/{task_id}"
+
+
+def path_name(value: Any, what: str) -> str:
+    """Role names and task ids become folder names in the cells."""
+    if not isinstance(value, str) or not value.strip() or "/" in value or value in (".", ".."):
+        raise PlanError(f"{what} must be a non-empty string without '/': {value!r}")
+    return value
+
+
 def rooted_path(value: str) -> str:
     """Normalize a project-relative path and reject paths that escape it."""
     if not isinstance(value, str) or not value:
@@ -76,36 +99,6 @@ class Role:
 
 
 @dataclass(frozen=True)
-class Collaboration:
-    id: str
-    owner: str
-    participants: tuple[str, ...]
-    max_messages: int = 50
-
-    @classmethod
-    def from_dict(cls, collaboration_id: str, value: Any) -> "Collaboration":
-        if not isinstance(collaboration_id, str) or not collaboration_id.strip():
-            raise PlanError("collaboration ids must be non-empty strings")
-        if not isinstance(value, dict):
-            raise PlanError(f"collaboration {collaboration_id!r} must be an object")
-        owner = value.get("owner")
-        if not isinstance(owner, str) or not owner.strip():
-            raise PlanError(f"collaboration {collaboration_id!r} needs a non-empty owner")
-        participants = string_list(value.get("participants", []), f"collaboration {collaboration_id}.participants")
-        if not participants or owner not in participants:
-            raise PlanError(f"collaboration {collaboration_id!r} owner must be one of its participants")
-        if len(set(participants)) != len(participants):
-            raise PlanError(f"collaboration {collaboration_id!r} participants must be unique")
-        max_messages = value.get("max_messages", 50)
-        if type(max_messages) is not int or max_messages < 1:
-            raise PlanError(f"collaboration {collaboration_id!r}.max_messages must be a whole number of at least 1")
-        return cls(collaboration_id, owner, tuple(participants), max_messages)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"owner": self.owner, "participants": list(self.participants), "max_messages": self.max_messages}
-
-
-@dataclass(frozen=True)
 class Review:
     """Another role reviews the task's work inside the task, round after round, until it passes."""
 
@@ -157,10 +150,11 @@ class Task:
     role: str | None  # None: the coordinator picks the role once the dependencies are done
     prompt: str
     depends_on: tuple[str, ...] = ()
-    collaboration_id: str | None = None
     write: tuple[str, ...] = ()  # narrows the role's write paths for this task, so tasks of one role can run side by side
     review: Review | None = None
     gate: Gate | None = None
+    outputs: dict[str, str] = field(default_factory=dict)  # file in the task's out folder -> its format, units and quality bar
+    inputs: dict[str, tuple[str, ...]] = field(default_factory=dict)  # upstream task -> the outputs of it this task gets
 
     @classmethod
     def from_dict(cls, value: Any) -> "Task":
@@ -169,16 +163,24 @@ class Task:
         task_id, role, prompt = value.get("id"), value.get("role"), value.get("prompt")
         if not all(isinstance(item, str) and item.strip() for item in (task_id, prompt)):
             raise PlanError("each task needs non-empty id and prompt strings")
+        path_name(task_id, "task id")
         if role is not None and (not isinstance(role, str) or not role.strip()):
             raise PlanError(f"task {task_id!r}.role must be a non-empty string, or omitted for the coordinator to choose")
         depends_on = string_list(value.get("depends_on", []), f"task {task_id}.depends_on")
-        collaboration_id = value.get("collaboration_id")
-        if collaboration_id is not None and (not isinstance(collaboration_id, str) or not collaboration_id.strip()):
-            raise PlanError(f"task {task_id!r}.collaboration_id must be a string or null")
         write = tuple(rooted_path(item) for item in string_list(value.get("write", []), f"task {task_id}.write"))
         review = Review.from_dict(task_id, value["review"]) if value.get("review") is not None else None
         gate = Gate.from_dict(task_id, value["gate"]) if value.get("gate") is not None else None
-        return cls(task_id, role, prompt, depends_on, collaboration_id, write, review, gate)
+        outputs, inputs = value.get("outputs", {}), value.get("inputs", {})
+        if not isinstance(outputs, dict) or not all(isinstance(spec, str) and spec.strip() for spec in outputs.values()):
+            raise PlanError(f"task {task_id!r}.outputs must map file names to what each must contain")
+        if not isinstance(inputs, dict):
+            raise PlanError(f"task {task_id!r}.inputs must map upstream tasks to lists of their outputs")
+        outputs = {output_name(task_id, name): spec for name, spec in outputs.items()}
+        inputs = {
+            source: tuple(output_name(task_id, name) for name in string_list(names, f"task {task_id}.inputs.{source}"))
+            for source, names in inputs.items()
+        }
+        return cls(task_id, role, prompt, depends_on, write, review, gate, outputs, inputs)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -186,14 +188,22 @@ class Task:
             **({"role": self.role} if self.role else {}),
             "prompt": self.prompt,
             "depends_on": list(self.depends_on),
-            **({"collaboration_id": self.collaboration_id} if self.collaboration_id else {}),
             **({"write": list(self.write)} if self.write else {}),
             **({"review": self.review.to_dict()} if self.review else {}),
             **({"gate": self.gate.to_dict()} if self.gate else {}),
+            **({"outputs": self.outputs} if self.outputs else {}),
+            **({"inputs": {source: list(names) for source, names in self.inputs.items()}} if self.inputs else {}),
         }
 
 
-def task_problem(task: Task, roles: dict[str, Role], collaborations: dict[str, Collaboration]) -> str | None:
+def output_name(task_id: str, name: Any) -> str:
+    """An output's path inside its task's out folder."""
+    if not isinstance(name, str) or rooted_path(name) == ".":
+        raise PlanError(f"task {task_id!r} names an output by an empty path: {name!r}")
+    return rooted_path(name)
+
+
+def task_problem(task: Task, roles: dict[str, Role]) -> str | None:
     """Why `task` can't run with these roles, or None. Shared by plan loading, coordinator-added tasks and assignment."""
     if task.role is not None and task.role not in roles:
         return f"task {task.id!r} uses unknown role {task.role!r}"
@@ -206,20 +216,35 @@ def task_problem(task: Task, roles: dict[str, Role], collaborations: dict[str, C
             return f"task {task.id!r} is reviewed by unknown role {task.review.by!r}"
         if task.review.by == task.role:
             return f"task {task.id!r} can't be reviewed by its own role {task.role!r}"
-    if task.collaboration_id is not None:
-        collaboration = collaborations.get(task.collaboration_id)
-        if collaboration is None:
-            return f"task {task.id!r} uses unknown collaboration {task.collaboration_id!r}"
-        if task.role is not None and task.role not in collaboration.participants:
-            return f"task {task.id!r} role {task.role!r} is not a participant in collaboration {task.collaboration_id!r}"
     return None
 
 
+def interface_problem(task: Task, tasks: dict[str, Task], upstream: set[str]) -> str | None:
+    """Why `task`'s inputs don't fit the outputs upstream of it, or None. `upstream`: the tasks it depends on, directly or not."""
+    names: dict[str, str] = {}
+    for source, wanted in task.inputs.items():
+        if source not in upstream:
+            return f"task {task.id!r} takes inputs from {source!r}, which it doesn't depend on"
+        undeclared = [name for name in wanted if name not in tasks[source].outputs]
+        if undeclared:
+            return f"task {task.id!r} takes {undeclared} from {source!r}, which doesn't declare them as outputs"
+        for name in wanted:
+            if name in names:  # inputs land side by side in one folder, without their source's name
+                return f"task {task.id!r} takes two inputs named {name!r}, from {names[name]!r} and {source!r}"
+            names[name] = source
+    return None
+
+
+def is_core(role: Role) -> bool:
+    """Core roles read the run folder, so they see the brief, the whole plan and every cell."""
+    return any(covers(path, PLAN_DIR) for path in role.permissions.read)
+
+
 def effective_role(role: Role, task: Task) -> Role:
-    """The role as this task runs it: a task's own write paths replace the role's, and stay readable."""
-    if not task.write:
-        return role
-    permissions = Permissions(tuple(dict.fromkeys((*role.permissions.read, *task.write))), task.write, role.permissions.contact)
+    """The role as this task runs it: its own cell, plus the task's write paths in place of the role's, all readable."""
+    own = cell(task.role)
+    write = tuple(dict.fromkeys((*(task.write or role.permissions.write), own)))
+    permissions = Permissions(tuple(dict.fromkeys((*role.permissions.read, *write))), write, role.permissions.contact)
     return Role(role.prompt, permissions, role.instances)
 
 
@@ -255,7 +280,6 @@ class Plan:
     tasks: tuple[Task, ...]
     parallel: int = 3
     version: int = 1
-    collaborations: dict[str, Collaboration] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, value: Any) -> "Plan":
@@ -296,9 +320,7 @@ class Plan:
         raw_roles = value.get("roles")
         if not isinstance(raw_roles, dict) or not raw_roles:
             raise PlanError("roles must be a non-empty object")
-        roles = {name: Role.from_dict(role) for name, role in raw_roles.items()}
-        if any(not isinstance(name, str) or not name.strip() for name in roles):
-            raise PlanError("role names must be non-empty strings")
+        roles = {path_name(name, "role name"): Role.from_dict(role) for name, role in raw_roles.items()}
         unknown_overrides = set(role_runtime) - set(roles)
         if unknown_overrides:
             raise PlanError(f"runtime overrides use unknown roles: {sorted(unknown_overrides)}")
@@ -306,18 +328,11 @@ class Plan:
             unknown = set(role.permissions.contact) - set(roles)
             if unknown:
                 raise PlanError(f"role {name!r} contacts unknown roles: {sorted(unknown)}")
-        raw_collaborations = value.get("collaborations", {})
-        if not isinstance(raw_collaborations, dict):
-            raise PlanError("collaborations must be an object")
-        collaborations = {
-            collaboration_id: Collaboration.from_dict(collaboration_id, collaboration)
-            for collaboration_id, collaboration in raw_collaborations.items()
-        }
-        for collaboration_id, collaboration in collaborations.items():
-            unknown = set(collaboration.participants) - set(roles)
-            if unknown:
-                raise PlanError(f"collaboration {collaboration_id!r} uses unknown roles: {sorted(unknown)}")
-
+        if value.get("collaborations"):
+            raise PlanError(
+                "collaborations are gone: give work that needs back-and-forth to one role (its instances share a cell), "
+                "or route it through the coordinator"
+            )
         raw_tasks = value.get("tasks", [])
         if not isinstance(raw_tasks, list):
             raise PlanError("tasks must be a list")
@@ -327,7 +342,7 @@ class Plan:
             raise PlanError("task ids must be unique")
         task_set = set(task_ids)
         for task in tasks:
-            problem = task_problem(task, roles, collaborations)
+            problem = task_problem(task, roles)
             if problem:
                 raise PlanError(problem)
             unknown = set(task.depends_on) - task_set
@@ -343,6 +358,9 @@ class Plan:
             outside = [target for target in (task.gate.may_rerun_from if task.gate else ()) if target not in before[task.id]]
             if outside:
                 raise PlanError(f"task {task.id!r} may only rerun tasks it depends on, directly or not: {outside}")
+            problem = interface_problem(task, {item.id: item for item in tasks}, before[task.id])
+            if problem:
+                raise PlanError(problem)
         return cls(
             brief=brief,
             acceptance=acceptance,
@@ -352,7 +370,6 @@ class Plan:
             roles=roles,
             tasks=tasks,
             parallel=parallel,
-            collaborations=collaborations,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -365,7 +382,6 @@ class Plan:
                 "parallel": self.parallel,
                 "overrides": self.role_runtime,
             },
-            "collaborations": {name: collaboration.to_dict() for name, collaboration in self.collaborations.items()},
             "roles": {name: role.to_dict() for name, role in self.roles.items()},
             "tasks": [task.to_dict() for task in self.tasks],
         }

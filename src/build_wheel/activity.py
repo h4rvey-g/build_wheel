@@ -20,7 +20,6 @@ class ActivityLog:
         task: str | None = None,
         detail: str = "",
         to: str | None = None,
-        collaboration_id: str | None = None,
         message_id: str | None = None,
         instance: int | None = None,
     ) -> None:
@@ -33,8 +32,6 @@ class ActivityLog:
         }
         if to:
             record["to"] = to
-        if collaboration_id:
-            record["collaboration_id"] = collaboration_id
         if message_id:
             record["message_id"] = message_id
         if instance:

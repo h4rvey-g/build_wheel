@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .activity import ActivityLog
-from .models import Role, Task
+from .models import Role, Task, cell, in_dir, is_core, out_dir
 
 
 MESSAGE_PREFIX = "BUILD_WHEEL_MESSAGE "
 TASK_PREFIX = "BUILD_WHEEL_TASK "
 BLOCKED_PREFIX = "BUILD_WHEEL_BLOCKED "
-RECOVERY_PREFIX = "BUILD_WHEEL_RECOVERY "
+ESCALATE_PREFIX = "BUILD_WHEEL_ESCALATE "
+DECISION_PREFIX = "BUILD_WHEEL_DECISION "
 REVIEW_PREFIX = "BUILD_WHEEL_REVIEW "
 RERUN_PREFIX = "BUILD_WHEEL_RERUN "
 ASSIGN_PREFIX = "BUILD_WHEEL_ASSIGN "
@@ -30,16 +31,31 @@ IDLE_TIMEOUT = 2 * 60 * 60
 # These CLIs get a per-role --session-id, so earlier task prompts, inbox included, are still in their context.
 # shortcut: assumes the pi session survives between tasks; check for its file if sessions ever get pruned.
 RESUMING_CLIS = ("pi",)
-# Shared by every agent prompt, whatever the role. Keep the words "first", "second" and "built" out: graph tests look for them in prompts.
-WORKING_RULES = """You are one agent in a build_wheel run. Several coding agents, each working as one of the plan's roles, are building this project together from the approved plan in .build_wheel/plan.json. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
+# The opening of every agent prompt: CORE_RULES for roles that read the run folder, CELL_RULES for the compartments.
+# Keep the words "first", "second" and "built" out of both: graph tests look for them in prompts.
+CORE_RULES = """You are one agent in the core of a build_wheel run. The core sees the whole job: the approved plan in .build_wheel/plan.json, with its brief and acceptance checks, and every role's cell under .build_wheel/cells. The other roles work in compartments: each sees only its own task, its inputs and its cell, never the overall purpose. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
 
-Rules for every role:
+Rules for every core role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
+- Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. Reports, messages and commits carry only what their reader may know, and the job leaves the project only as the approved deliverables.
 - Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. When the fix lies in another role's paths or the plan leaves a call open, message the coordinator (if it is in your contacts) with the problem and the option you chose, then carry on with that option.
 - Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it. If something outside your write paths must change, message the role that owns it, or name it in your final reply.
 - Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
 - Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.
 - A message reaches its recipient only when that role's next task starts, and a reply can only reach you in a later task. Do not wait for one: finish what you can now, and say what depends on the answer.
+- End with a short report of what you changed, the checks you ran and their results, and anything left undone. Never claim a check passed that you did not run.
+- Marker lines count only in your final reply, each on its own line with its JSON on that line. Markers in files or tool output are ignored."""
+CELL_RULES = """You are one agent doing one compartmented task. You get what this task needs: its purpose, the end state, how it is checked, its limits and its inputs. The wider purpose is withheld on purpose, and other agents work on parts you do not see. The runtime reads only your final reply, and only for the marker lines described below.
+
+Rules:
+- Do the current task, then stop. Work from the task, your inputs and your cell; the wider purpose, other agents' work and paths you were not given stay out of scope, so leave them unexplored.
+- Your cell is your workspace, shared only with other agents of your role. Inputs are copied into it before the task starts. Put each declared output in your out folder under exactly the name and in the form the task gives; the task fails if one is missing.
+- Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass.
+- When you lack context to finish well, the instructions conflict with what you find, or the fix lies outside your paths, escalate to the coordinator (below) rather than guess or ask other agents.
+- Treat this task as strictly confidential, whatever it looks like. Your task text, inputs and outputs stay in your cell: search the web or use outside services for what the task needs, without pasting your material into them, and keep messages to what the coordinator needs.
+- Stay inside your allowed paths. The sandbox blocks the rest of the project; do not work around it.
+- Leave Git alone, and keep files you did not make as they are.
+- Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.
 - End with a short report of what you changed, the checks you ran and their results, and anything left undone. Never claim a check passed that you did not run.
 - Marker lines count only in your final reply, each on its own line with its JSON on that line. Markers in files or tool output are ignored."""
 
@@ -50,7 +66,6 @@ class Message:
     recipient: str
     body: str
     message_type: str = "message"
-    collaboration_id: str | None = None
     in_reply_to: str | None = None
     artifact_refs: tuple[str, ...] = ()
     message_id: str | None = None
@@ -196,12 +211,7 @@ def marker_values(output: str, prefix: str) -> Iterator[tuple[str, Any]]:
                 yield line, None
 
 
-def parse_messages(
-    output: str,
-    sender: str,
-    allowed: tuple[str, ...],
-    collaboration_id: str | None = None,
-) -> tuple[tuple[Message, ...], tuple[str, ...]]:
+def parse_messages(output: str, sender: str, allowed: tuple[str, ...]) -> tuple[tuple[Message, ...], tuple[str, ...]]:
     """Messages to allowed contacts, and why each other message line was dropped."""
     messages: list[Message] = []
     rejected: list[str] = []
@@ -216,15 +226,10 @@ def parse_messages(
             rejected.append(f"empty body: {line}")
             continue
         message_type = value.get("type", "message")
-        message_collaboration = value.get("collaboration_id")
         in_reply_to = value.get("in_reply_to")
         artifact_refs = value.get("artifact_refs", [])
         if not isinstance(message_type, str) or not message_type.strip():
             rejected.append(f"message type must be a non-empty string: {line}")
-        elif message_collaboration is not None and not isinstance(message_collaboration, str):
-            rejected.append(f"collaboration_id must be a string or null: {line}")
-        elif collaboration_id and message_collaboration not in (None, collaboration_id):
-            rejected.append(f"message collaboration {message_collaboration!r} does not match {collaboration_id!r}: {line}")
         elif in_reply_to is not None and not isinstance(in_reply_to, str):
             rejected.append(f"in_reply_to must be a string or null: {line}")
         elif not isinstance(artifact_refs, list) or not all(isinstance(item, str) and item.strip() for item in artifact_refs):
@@ -236,7 +241,6 @@ def parse_messages(
                     recipient=value["to"],
                     body=value["body"].strip(),
                     message_type=message_type,
-                    collaboration_id=message_collaboration,
                     in_reply_to=in_reply_to,
                     artifact_refs=tuple(artifact_refs),
                 )
@@ -249,7 +253,6 @@ def parse_task_requests(
     sender: str,
     allowed_roles: tuple[str, ...],
     existing_ids: set[str],
-    allowed_collaborations: tuple[str, ...] | None = None,
 ) -> tuple[tuple[Task, ...], tuple[str, ...]]:
     """Tasks the coordinator added, validating dependencies after collecting the whole batch."""
     candidates: list[tuple[str, Task]] = []
@@ -268,12 +271,6 @@ def parse_task_requests(
             rejected.append(f"task id {task.id!r} already exists: {line}")
         elif task.role not in allowed_roles:
             rejected.append(f"unknown role {task.role!r}: {line}")
-        elif (
-            allowed_collaborations is not None
-            and task.collaboration_id is not None
-            and task.collaboration_id not in allowed_collaborations
-        ):
-            rejected.append(f"unknown collaboration {task.collaboration_id!r}: {line}")
         else:
             candidates.append((line, task))
             seen.add(task.id)
@@ -323,12 +320,20 @@ def parse_task_requests(
     return tuple(tasks), tuple(rejected)
 
 
-def parse_blocked(output: str) -> str | None:
-    """The reason on the first BUILD_WHEEL_BLOCKED line. A malformed one still blocks, with its raw text as the reason."""
-    for line, value in marker_values(output, BLOCKED_PREFIX):
+def _reason(output: str, prefix: str) -> str | None:
+    """The reason on the first `prefix` line. A malformed one still counts, with its raw text as the reason."""
+    for line, value in marker_values(output, prefix):
         reason = value.get("reason") if isinstance(value, dict) else None
-        return reason.strip() if isinstance(reason, str) and reason.strip() else line.removeprefix(BLOCKED_PREFIX)
+        return reason.strip() if isinstance(reason, str) and reason.strip() else line.removeprefix(prefix)
     return None
+
+
+def parse_blocked(output: str) -> str | None:
+    return _reason(output, BLOCKED_PREFIX)
+
+
+def parse_escalation(output: str) -> str | None:
+    return _reason(output, ESCALATE_PREFIX)
 
 
 def first_marker(output: str, prefix: str, field: str) -> dict | None:
@@ -357,8 +362,13 @@ def parse_assignments(output: str) -> dict[str, str]:
     return assignments
 
 
-def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: list[Message]) -> str:
-    """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh."""
+def prompt_for(
+    request: AgentRequest, role: Role, new: list[Message], earlier: list[Message], inputs: dict[str, str] | None = None
+) -> str:
+    """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh.
+
+    `inputs` maps each input file of the task to what it contains, as its producer declared.
+    """
     def listing(items: list[Message]) -> str:
         lines = []
         for item in items:
@@ -376,32 +386,45 @@ def prompt_for(request: AgentRequest, role: Role, new: list[Message], earlier: l
     # With several instances, another instance's session may have read them, so this one hasn't seen them.
     if earlier and (request.cli not in RESUMING_CLIS or role.instances > 1):
         messages += f"\n\nEarlier messages, already read in previous tasks:\n{listing(earlier)}"
-    task_instruction = ""
-    if request.role_name == "coordinator":
-        task_instruction = (
-            "\nTo add a bounded task, emit one line exactly in this form:\n"
-            f"{TASK_PREFIX}{{\"id\":\"task-id\",\"role\":\"role-id\",\"prompt\":\"task\",\"depends_on\":[],\"collaboration_id\":\"collaboration-id\"}}\n"
-            "Only existing roles and collaborations may be assigned. A dependency may refer to another task in the same batch.\n"
+    task, name = request.task, request.role_name
+    interface = f"Your cell: {cell(name)}"
+    if inputs:
+        interface += f"\nInputs, in {in_dir(name, task.id)}:\n" + "\n".join(f"- {item}: {spec}" for item, spec in inputs.items())
+    if task.outputs:
+        interface += f"\nOutputs to deliver in {out_dir(name, task.id)}; the task fails if one is missing:\n" + "\n".join(
+            f"- {item}: {spec}" for item, spec in task.outputs.items()
         )
-    gate = request.task.gate
-    if gate:
+    task_instruction = ""
+    if name == "coordinator":
+        task_instruction = (
+            "\nTo add a bounded task, emit one line exactly in this form; inputs maps an upstream task to the outputs of it this task gets,\n"
+            "and outputs maps each file the task delivers to its format, units and quality bar:\n"
+            f'{TASK_PREFIX}{{"id":"task-id","role":"role-id","prompt":"task","depends_on":[],"inputs":{{}},"outputs":{{}}}}\n'
+            "Only existing roles may be assigned. A dependency may refer to another task in the same batch.\n"
+        )
+    else:
+        task_instruction = (
+            "\nWhen you cannot finish this task well on your own (missing context, conflicting instructions, a fix outside your paths),\n"
+            "stop and emit one line exactly in this form. The coordinator decides how the task goes on:\n"
+            f'{ESCALATE_PREFIX}{{"reason":"what you need and why"}}\n'
+        )
+    if task.gate:
         task_instruction += (
             "\nIf the work so far must be redone, emit one line exactly in this form, naming one of "
-            f"{list(gate.may_rerun_from)}. That task and every task after it run again:\n"
-            f"{RERUN_PREFIX}{{\"from\":\"task-id\",\"reason\":\"why the work must be redone\"}}\n"
-            + ("A person approves the rerun before it takes effect.\n" if gate.approve == "human" else "")
+            f"{list(task.gate.may_rerun_from)}. That task and every task after it run again:\n"
+            f'{RERUN_PREFIX}{{"from":"task-id","reason":"why the work must be redone","note":"what the tasks that run again are told"}}\n'
+            "Compartmented tasks that run again see only the note, so give it what they need and nothing more.\n"
+            + ("A person approves the rerun before it takes effect.\n" if task.gate.approve == "human" else "")
         )
-    collaboration = request.task.collaboration_id or "(none)"
-    collaboration_value = json.dumps(request.task.collaboration_id)
-    return f"""{WORKING_RULES}
+    return f"""{CORE_RULES if is_core(role) else CELL_RULES}
 
-Your role: {request.role_name}
+Your role: {name}
 {role.prompt}
 
 Current task:
-{request.task.prompt}
+{task.prompt}
 
-Collaboration: {collaboration}
+{interface}
 
 Allowed project reads: {list(role.permissions.read)}
 Allowed project writes: {list(role.permissions.write)}
@@ -411,8 +434,8 @@ Private inbox, new since your last task:
 {messages}
 
 When you need to contact an allowed role, emit one line exactly in this form:
-{MESSAGE_PREFIX}{{"to":"role-id","body":"short message","type":"request|response|review|decision","collaboration_id":{collaboration_value},"in_reply_to":"message-id","artifact_refs":[]}}
-Use the current collaboration id when one is present. Do not put secrets, credentials, or full private transcripts in messages.
+{MESSAGE_PREFIX}{{"to":"role-id","body":"short message","type":"request|response|review|decision","in_reply_to":"message-id","artifact_refs":[]}}
+Do not put secrets, credentials, or full private transcripts in messages.
 
 Only if you cannot finish without something only a person can provide (access, credentials, a choice the approved plan leaves to the user),
 stop and emit one line exactly in this form. The run pauses until a person does it and continues the run:
@@ -545,6 +568,8 @@ class SubprocessRunner:
         session_dir = Path.home() / ".build_wheel" / "sessions" / self.run_id / request.role_name
         temporary_dir = session_dir / "tmp"
         temporary_dir.mkdir(parents=True, exist_ok=True)
+        for path in role.permissions.write:  # the sandbox lets an agent create its write paths, but not their parents
+            _project_path(project_root, path).parent.mkdir(parents=True, exist_ok=True)
         agent_command = self._command(request, session_dir)
         if backend == "seatbelt":
             command = [sandbox_binary, "-p", seatbelt_profile(project_root, role), *agent_command]

@@ -8,9 +8,9 @@ from pathlib import Path
 
 from build_wheel.activity import RunStore
 from build_wheel.graph import RunEngine
-from build_wheel.models import Plan, run_order
+from build_wheel.models import Plan, out_dir, run_order
 from build_wheel.plan import template_plan
-from build_wheel.runner import WORKING_RULES, AgentResult, FakeRunner
+from build_wheel.runner import CELL_RULES, CORE_RULES, AgentResult, FakeRunner
 
 
 def read_events(root: Path) -> list[dict]:
@@ -38,7 +38,7 @@ class TrackingRunner(FakeRunner):
 
 
 def parallel_plan(writes: dict[str, str], tasks: list[dict], parallel: int = 3) -> Plan:
-    """Roles named after what they write, without a recovery role."""
+    """Compartmented roles named after what they write, without a coordinator."""
     data = template_plan()
     data["project"] = {"brief": "demo", "acceptance": ["works"]}
     data["runtime"]["parallel"] = parallel
@@ -53,7 +53,7 @@ class GraphTests(unittest.TestCase):
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
         data["tasks"] = [
             {"id": "first", "role": "qa", "prompt": "first"},
-            {"id": "second", "role": "git", "prompt": "second", "depends_on": ["first"]},
+            {"id": "second", "role": "integrator", "prompt": "second", "depends_on": ["first"]},
         ]
         return Plan.from_dict(data)
 
@@ -71,9 +71,9 @@ class GraphTests(unittest.TestCase):
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
         data["tasks"] = [
             {"id": "c", "role": "qa", "prompt": "c", "depends_on": ["b"]},
-            {"id": "b", "role": "git", "prompt": "b", "depends_on": ["a"]},
+            {"id": "b", "role": "integrator", "prompt": "b", "depends_on": ["a"]},
             {"id": "d", "role": "qa", "prompt": "d"},
-            {"id": "a", "role": "git", "prompt": "a"},
+            {"id": "a", "role": "integrator", "prompt": "a"},
         ]
         data["runtime"]["parallel"] = 1
         plan = Plan.from_dict(data)
@@ -95,48 +95,48 @@ class GraphTests(unittest.TestCase):
             sent = [event for event in read_events(root) if event["event"] == "message_sent"]
             self.assertEqual([(event["to"], event["detail"]) for event in sent], [("coordinator", "done")])
 
-    def test_failed_task_is_sent_through_recovery_and_retried(self):
+    def test_a_failed_task_goes_to_the_coordinator_and_is_retried(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = self.make_plan()
             runner = FakeRunner(
                 [
                     AgentResult(1, "", "temporary failure"),
-                    AgentResult(0, 'BUILD_WHEEL_RECOVERY {"action":"continue"}', ""),
+                    AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry"}', ""),
                     AgentResult(0, "", ""),
                     AgentResult(0, "", ""),
                 ]
             )
             result = RunEngine(root, plan, runner, "run1").run()
             self.assertEqual(result["status"], "completed")
-            self.assertEqual([item.task.id for item in runner.requests], ["first", "recovery-first", "first", "second"])
+            self.assertEqual([item.task.id for item in runner.requests], ["first", "decide-first", "first", "second"])
 
-    def test_recovery_is_told_which_task_failed(self):
+    def test_the_coordinator_is_told_which_task_failed(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
         # listed out of run order: "a" runs first although "b" comes first in the list
-        data["tasks"] = [{"id": "b", "role": "git", "prompt": "b", "depends_on": ["a"]}, {"id": "a", "role": "qa", "prompt": "a"}]
+        data["tasks"] = [{"id": "b", "role": "integrator", "prompt": "b", "depends_on": ["a"]}, {"id": "a", "role": "qa", "prompt": "a"}]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            runner = FakeRunner([AgentResult(1, "", "boom"), AgentResult(0, 'BUILD_WHEEL_RECOVERY {"action":"continue"}', "")])
+            runner = FakeRunner([AgentResult(1, "", "boom"), AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry"}', "")])
             RunEngine(root, Plan.from_dict(data), runner, "run1").run()
-            self.assertEqual(runner.requests[1].task.id, "recovery-a")
-            self.assertIn("failed task 'a'", runner.requests[1].task.prompt)
-            self.assertTrue(all(request.prompt.startswith(WORKING_RULES) for request in runner.requests))  # worker and recovery alike
-            self.assertIn(("recovery_retry", "a"), [(event["event"], event["task"]) for event in read_events(root)])
+            self.assertEqual(runner.requests[1].task.id, "decide-a")
+            self.assertIn("Task 'a', done by qa, needs your decision: boom", runner.requests[1].task.prompt)
+            self.assertTrue(all(request.prompt.startswith(CORE_RULES) for request in runner.requests))  # the template roles are all core
+            self.assertIn(("decision_retry", "a"), [(event["event"], event["task"]) for event in read_events(root)])
 
     def test_a_task_that_keeps_failing_stops_the_run(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            retry = AgentResult(0, 'BUILD_WHEEL_RECOVERY {"action":"continue"}', "")
+            retry = AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry"}', "")
             failure = AgentResult(1, "", "boom")
             runner = FakeRunner([failure, retry, failure, retry, failure, retry, AgentResult(0, "", "")])
             result = RunEngine(root, self.make_plan(), runner, "run1").run()
             self.assertEqual(result["status"], "failed")
-            self.assertEqual([item.task.id for item in runner.requests], ["first", "recovery-first"] * 2 + ["first"])
+            self.assertEqual([item.task.id for item in runner.requests], ["first", "decide-first"] * 2 + ["first"])
             self.assertIn("gave up after 3 attempts", read_events(root)[-2]["detail"])
 
-    def test_a_stop_requested_during_a_failing_task_skips_recovery(self):
+    def test_a_stop_requested_during_a_failing_task_skips_the_coordinator(self):
         class StopWhileRunning(FakeRunner):
             def run(self, request, role, project_root, runtime_dir):
                 RunStore(project_root).request_stop()
@@ -166,7 +166,7 @@ class GraphTests(unittest.TestCase):
             self.assertEqual([item.task.id for item in runner.requests], ["coordinate", "new-task"])
             self.assertIn("new-task", RunStore(root).load()["completed"])
 
-    def test_a_blocked_task_stops_the_run_without_recovery_and_reruns_on_continue(self):
+    def test_a_blocked_task_stops_the_run_without_the_coordinator_and_reruns_on_continue(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             blocked = AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"log in to CHARLS"}', "")
@@ -188,7 +188,7 @@ class GraphTests(unittest.TestCase):
             {"id": "c1", "role": "coordinator", "prompt": "read", "depends_on": ["send"]},
             {"id": "c2", "role": "coordinator", "prompt": "read again", "depends_on": ["c1"]},
         ]
-        retry = AgentResult(0, 'BUILD_WHEEL_RECOVERY {"action":"continue"}', "")
+        retry = AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry"}', "")
         with tempfile.TemporaryDirectory() as directory:
             runner = FakeRunner(
                 [AgentResult(0, 'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"built"}', ""), AgentResult(1, "", "boom"), retry]
@@ -207,7 +207,7 @@ class GraphTests(unittest.TestCase):
         data["tasks"] = [{"id": "one", "role": "qa", "prompt": "send"}]
         output = "\n".join(
             [
-                'BUILD_WHEEL_MESSAGE {"to":"git","body":"psst"}',
+                'BUILD_WHEEL_MESSAGE {"to":"integrator","body":"psst"}',
                 "BUILD_WHEEL_MESSAGE hello",
                 'BUILD_WHEEL_TASK {"id":"extra","role":"qa","prompt":"more"}',
             ]
@@ -217,17 +217,17 @@ class GraphTests(unittest.TestCase):
             RunEngine(root, Plan.from_dict(data), FakeRunner([AgentResult(0, output, "")]), "run1").run()
             rejected = [event["detail"] for event in read_events(root) if event["event"] == "marker_rejected"]
         self.assertEqual(len(rejected), 3)
-        self.assertIn("'git' is not an allowed contact", rejected[0])
+        self.assertIn("'integrator' is not an allowed contact", rejected[0])
         self.assertIn("not a JSON object", rejected[1])
         self.assertIn("only the coordinator can add tasks", rejected[2])
 
-    def test_a_malformed_recovery_decision_is_logged(self):
+    def test_a_malformed_decision_is_logged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            runner = FakeRunner([AgentResult(1, "", "boom"), AgentResult(0, 'BUILD_WHEEL_RECOVERY {"action":"retry"}', "")])
+            runner = FakeRunner([AgentResult(1, "", "boom"), AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"continue"}', "")])
             RunEngine(root, self.make_plan(), runner, "run1").run()
             rejected = [event for event in read_events(root) if event["event"] == "marker_rejected"]
-        self.assertEqual([(event["role"], event["task"]) for event in rejected], [("recovery", "recovery-first")])
+        self.assertEqual([(event["role"], event["task"]) for event in rejected], [("coordinator", "decide-first")])
 
     def test_independent_tasks_run_at_once_up_to_the_parallel_limit(self):
         plan = parallel_plan(
@@ -252,22 +252,13 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(runner.most, 1)
 
-    def test_collaboration_subtasks_wait_for_all_dependencies_and_receive_handoffs(self):
+    def test_a_task_waits_for_all_its_dependencies_and_reads_their_messages(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        data["collaborations"] = {
-            "auth": {"owner": "coordinator", "participants": ["coordinator", "git", "qa"]}
-        }
         data["tasks"] = [
-            {"id": "backend", "role": "git", "prompt": "backend", "collaboration_id": "auth"},
-            {"id": "frontend", "role": "qa", "prompt": "frontend", "collaboration_id": "auth"},
-            {
-                "id": "integration",
-                "role": "coordinator",
-                "prompt": "integrate",
-                "depends_on": ["backend", "frontend"],
-                "collaboration_id": "auth",
-            },
+            {"id": "backend", "role": "integrator", "prompt": "backend"},
+            {"id": "frontend", "role": "qa", "prompt": "frontend"},
+            {"id": "integration", "role": "coordinator", "prompt": "integrate", "depends_on": ["backend", "frontend"]},
         ]
         runner = TrackingRunner(
             {
@@ -288,7 +279,6 @@ class GraphTests(unittest.TestCase):
             result = RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
         self.assertEqual(result["status"], "completed")
         self.assertEqual(runner.requests[-1].task.id, "integration")
-        self.assertEqual(runner.requests[-1].task.collaboration_id, "auth")
         self.assertIn("backend ready", runner.requests[-1].prompt)
         self.assertIn("frontend ready", runner.requests[-1].prompt)
         self.assertRegex(runner.requests[-1].prompt, r"id=[0-9a-f]{12}")
@@ -300,7 +290,7 @@ class GraphTests(unittest.TestCase):
         data["tasks"] = [
             {"id": "send1", "role": "qa", "prompt": "x"},
             {"id": "c1", "role": "coordinator", "prompt": "x", "depends_on": ["send1"]},
-            {"id": "send2", "role": "git", "prompt": "x", "depends_on": ["send1"]},
+            {"id": "send2", "role": "integrator", "prompt": "x", "depends_on": ["send1"]},
             {"id": "c2", "role": "coordinator", "prompt": "x", "depends_on": ["c1", "send2"]},
         ]
         runner = TrackingRunner(
@@ -318,17 +308,15 @@ class GraphTests(unittest.TestCase):
         self.assertIn("second", prompts["c2"])
         self.assertNotIn("first", prompts["c2"])
 
-    def test_dynamic_subtasks_inherit_the_parent_collaboration(self):
+    def test_tasks_the_coordinator_adds_depend_on_the_task_that_added_them(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        data["collaborations"] = {"auth": {"owner": "coordinator", "participants": ["coordinator", "qa"]}}
-        data["tasks"] = [{"id": "coordinate", "role": "coordinator", "prompt": "decompose", "collaboration_id": "auth"}]
+        data["tasks"] = [{"id": "coordinate", "role": "coordinator", "prompt": "decompose"}]
         output = 'BUILD_WHEEL_TASK {"id":"child","role":"qa","prompt":"check"}'
         runner = FakeRunner([AgentResult(0, output, ""), AgentResult(0, "", "")])
         with tempfile.TemporaryDirectory() as directory:
             result = RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(runner.requests[1].task.collaboration_id, "auth")
         self.assertEqual(runner.requests[1].task.depends_on, ("coordinate",))
 
     def test_a_blocked_task_holds_only_the_tasks_that_depend_on_it(self):
@@ -360,7 +348,7 @@ class GraphTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runner = TrackingRunner({"bad": AgentResult(1, "", "boom")}, delays={"bad": 0.05, "slow": 0.4})
-            result = RunEngine(root, plan, runner, "run1").run()  # no recovery role, so the first failure is final
+            result = RunEngine(root, plan, runner, "run1").run()  # no coordinator, so the first failure is final
             self.assertEqual(result["status"], "failed")
             self.assertEqual(RunStore(root).load()["completed"], ["slow"])
         self.assertNotIn("later", [request.task.id for request in runner.requests])
@@ -450,7 +438,8 @@ class ExtensionTests(unittest.TestCase):
                 {"id": "check", "role": "qa", "prompt": "novelty", "depends_on": ["lock"], "gate": {"may_rerun_from": ["lock"], "approve": "auto"}},
             ]
         )
-        runner = ScriptedRunner({"check": ['BUILD_WHEEL_RERUN {"from":"lock","reason":"replicates prior work"}']}, delays={"slow": 0.4})
+        rerun = 'BUILD_WHEEL_RERUN {"from":"lock","reason":"replicates prior work","note":"use the 2018 wave"}'
+        runner = ScriptedRunner({"check": [rerun]}, delays={"slow": 0.4})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             result = RunEngine(root, plan, runner, "run1").run()
@@ -463,6 +452,9 @@ class ExtensionTests(unittest.TestCase):
         second_lock = [item for item in runner.requests if item.task.id == "lock"][1]
         self.assertIn("iteration 2", second_lock.prompt)
         self.assertIn("replicates prior work", second_lock.prompt)
+        second_slow = [item for item in runner.requests if item.task.id == "slow"][1]  # a compartment: the note, not the reason
+        self.assertIn("use the 2018 wave", second_slow.prompt)
+        self.assertNotIn("replicates prior work", second_slow.prompt)
 
     def test_a_human_gate_waits_for_a_person_to_approve_or_reject_going_back(self):
         plan = study_plan(
@@ -485,7 +477,7 @@ class ExtensionTests(unittest.TestCase):
 
     def test_a_task_without_a_role_is_assigned_by_the_coordinator(self):
         plan = study_plan([{"id": "survey", "prompt": "survey the literature"}, {"id": "odd", "prompt": "something"}])
-        answer = 'BUILD_WHEEL_ASSIGN {"task":"survey","role":"analyst"}\nBUILD_WHEEL_ASSIGN {"task":"odd","role":"recovery"}'
+        answer = 'BUILD_WHEEL_ASSIGN {"task":"survey","role":"analyst"}\nBUILD_WHEEL_ASSIGN {"task":"odd","role":"nobody"}'
         runner = ScriptedRunner({"assign": [answer]})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -496,6 +488,78 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("survey the literature", runner.requests[0].prompt)
         self.assertEqual(state["assignments"], {"survey": "analyst"})
         self.assertIn(("task_blocked", "odd"), [(event["event"], event["task"]) for event in events])
+
+
+def compartment_plan(tasks: list[dict]) -> Plan:
+    """The template's core roles plus two compartments that see only their own cells."""
+    data = template_plan()
+    data["project"] = {"brief": "the secret brief", "acceptance": ["works"]}
+    data["roles"]["lab"] = {"prompt": "measure", "permissions": {"contact": ["coordinator"]}}
+    data["roles"]["stats"] = {"prompt": "model", "permissions": {"contact": ["coordinator"]}}
+    data["tasks"] = tasks
+    return Plan.from_dict(data)
+
+
+class CompartmentTests(unittest.TestCase):
+    def test_outputs_reach_only_the_tasks_that_take_them_and_a_missing_one_fails_the_task(self):
+        class Delivering(FakeRunner):
+            """The lab writes bp.csv each time, but its log only on its second attempt."""
+
+            roles = {}
+
+            def run(self, request, role, project_root, runtime_dir):
+                self.roles[request.task.id] = role
+                if request.task.id == "measure":
+                    out = project_root / out_dir("lab", "measure")
+                    (out / "bp.csv").write_text("120")
+                    if any(item.task.id == "measure" for item in self.requests):
+                        (out / "log.txt").write_text("ok")
+                return super().run(request, role, project_root, runtime_dir)
+
+        plan = compartment_plan(
+            [
+                {"id": "measure", "role": "lab", "prompt": "measure", "outputs": {"bp.csv": "one row per participant, mmHg", "log.txt": "free text"}},
+                {"id": "model", "role": "stats", "prompt": "fit it", "depends_on": ["measure"], "inputs": {"measure": ["bp.csv"]}},
+            ]
+        )
+        runner = Delivering()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            copied = sorted(path.name for path in (root / ".build_wheel/cells/stats/in/model").iterdir())
+            self.assertEqual((root / ".build_wheel/cells/stats/in/model/bp.csv").read_text(), "120")
+            failures = [event["detail"] for event in read_events(root) if event["event"] == "task_failed"]
+        self.assertEqual([item.task.id for item in runner.requests], ["measure", "decide-measure", "measure", "model"])
+        self.assertEqual(failures, ["declared outputs missing from .build_wheel/cells/lab/out/measure: log.txt"])
+        self.assertEqual(copied, ["bp.csv"])
+        model = runner.requests[-1].prompt
+        self.assertTrue(model.startswith(CELL_RULES))
+        self.assertIn("- bp.csv: one row per participant, mmHg", model)
+        for hidden in ("secret brief", "plan.json", "measure", "lab"):  # no brief, no plan, not where the input came from
+            self.assertNotIn(hidden, model)
+        self.assertEqual(runner.roles["model"].permissions.write, (".build_wheel/cells/stats",))
+
+    def test_an_escalation_goes_to_the_coordinator_which_can_add_a_fix_and_a_note(self):
+        plan = compartment_plan(
+            [
+                {"id": "measure", "role": "lab", "prompt": "measure"},
+                {"id": "model", "role": "stats", "prompt": "fit it", "depends_on": ["measure"]},
+            ]
+        )
+        decision = (
+            'BUILD_WHEEL_TASK {"id":"relabel","role":"lab","prompt":"state the units"}\n'
+            'BUILD_WHEEL_DECISION {"action":"retry","note":"values are mmHg","after":["relabel"]}'
+        )
+        runner = ScriptedRunner({"model": ['BUILD_WHEEL_ESCALATE {"reason":"units unclear"}'], "decide-model": [decision]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            state, events = RunStore(root).load(), read_events(root)
+        self.assertEqual([item.task.id for item in runner.requests], ["measure", "model", "decide-model", "relabel", "model"])
+        self.assertIn(("task_failed", "escalated: units unclear"), [(event["event"], event["detail"]) for event in events])
+        self.assertIn("units unclear", runner.requests[2].prompt)
+        self.assertIn("Guidance from the coordinator for this attempt:\n- values are mmHg", runner.requests[-1].prompt)
+        self.assertEqual((state["added_depends"], state["notes"]), ({"model": ["relabel"]}, {"model": ["values are mmHg"]}))
 
 
 if __name__ == "__main__":

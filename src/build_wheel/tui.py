@@ -43,10 +43,9 @@ EVENTS = {
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
-    "recovery_retry": ("↻", "magenta", "recovery retries {task}"),
-    "recovery_stopped": ("■", "red", "recovery stopped the run at {task}"),
-    "recovery_failed": ("✗", "red", "recovery failed on {task}: {detail}"),
-    "collaboration_limit": ("⚠", "yellow", "{role} reached the collaboration message limit in {task}: {detail}"),
+    "decision_retry": ("↻", "magenta", "coordinator retries {task} {detail}"),
+    "decision_stopped": ("■", "red", "coordinator stopped the run at {task}: {detail}"),
+    "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
 }
@@ -200,8 +199,6 @@ def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, afte
 
     `after` names the sending task: tasks run in parallel, so only a task that depends on it is sure to read it.
     """
-    if recipient == "recovery":
-        return "the next failure"
     before = ancestors([item.task for item in view.tasks]) if after else {}
     for position, item in enumerate(view.tasks):
         if item.task.role != recipient:
@@ -261,7 +258,7 @@ def render_header(view: RunView) -> Text:
         if view.status == "running" and view.started_at:
             text.append(f"   elapsed {_duration(view.now - view.started_at)}", "dim")
     errors = sum(level == "error" for level, _ in view.findings)
-    warnings = len(view.findings) - errors
+    warnings = sum(level == "warning" for level, _ in view.findings)
     if errors:
         text.append(f"   ✗ {errors} plan error{'s' * (errors != 1)}", "red")
     elif warnings and view.status == "not started":
@@ -279,7 +276,7 @@ def _worker(item: TaskView) -> str:
 
 def _project_row(view: RunView) -> tuple[str, tuple[Text, Text, Text, Text]]:
     levels = {level for level, _ in view.findings}
-    mark = ("✗", "red") if "error" in levels or view.plan is None else ("⚠", "yellow") if levels else ("◆", "cyan")
+    mark = ("✗", "red") if "error" in levels or view.plan is None else ("⚠", "yellow") if "warning" in levels else ("◆", "cyan")
     return "project", (Text(*mark), Text("project", "bold cyan"), Text(""), Text("plan check · brief", "dim"))
 
 
@@ -336,9 +333,6 @@ def render_role(view: RunView, name: str) -> Text:
     text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
     text.append("\nmessages to  " + (", ".join(role.permissions.contact) or "nobody"))
     text.append("\nmessages from " + (", ".join(senders) or "nobody"))
-    collaborations = [f"{item.id} (owner {item.owner})" for item in plan.collaborations.values() if name in item.participants]
-    if collaborations:
-        text.append("\ncollaborations " + ", ".join(collaborations))
     reviewed_by = sorted({item.task.review.by for item in mine if item.task.review})
     reviews_for = [item.task.id for item in view.tasks if item.task.review and item.task.review.by == name]
     if reviewed_by:
@@ -369,9 +363,10 @@ def render_project(view: RunView) -> Text:
         return text
     text.append("Plan check\n", "bold")
     for level, message in view.findings:
-        text.append("✗ " if level == "error" else "⚠ ", "red" if level == "error" else "yellow")
+        symbol, color = {"error": ("✗ ", "red"), "warning": ("⚠ ", "yellow")}.get(level, ("· ", "cyan"))
+        text.append(symbol, color)
         text.append(message + "\n")
-    if not view.findings:
+    if not any(level in ("error", "warning") for level, _ in view.findings):
         text.append("✓ no problems found\n", "green")
     text.append(f"\nAcceptance ({len(view.plan.acceptance)})\n", "bold")
     for number, check in enumerate(view.plan.acceptance, 1):
@@ -416,13 +411,6 @@ def render_task(view: RunView, task_id: str) -> Text:
     if item.task.gate:
         approval = "a person approves" if item.task.gate.approve == "human" else "applied at once"
         text.append(f"\nmay send the work back to {', '.join(item.task.gate.may_rerun_from)} ({approval})", "magenta")
-    if item.task.collaboration_id:
-        collaboration = plan.collaborations.get(item.task.collaboration_id)
-        if collaboration:
-            text.append(
-                f"\ncollaboration {collaboration.id} · owner {collaboration.owner} · participants {', '.join(collaboration.participants)}",
-                "cyan",
-            )
     if item.dynamic:
         text.append(" · added by the coordinator", "cyan")
     statuses = {other.task.id: other.status for other in view.tasks}
@@ -432,6 +420,10 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(f"{dependency_symbol} {dependency}  ", dependency_color)
     if not item.task.depends_on:
         text.append("nothing, can run first", "dim")
+    if item.task.inputs:
+        text.append("\ntakes        " + ", ".join(f"{name} from {source}" for source, names in item.task.inputs.items() for name in names))
+    if item.task.outputs:
+        text.append("\ndelivers     " + "; ".join(f"{name}: {spec}" for name, spec in item.task.outputs.items()))
     writes = role.permissions.write
     reads = [path for path in role.permissions.read if path not in writes]
     text.append("\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
@@ -488,7 +480,7 @@ def activity_entries(view: RunView, role: str | None = None) -> list[ActivityEnt
             if group is None:
                 if role and event.get("role") != role:
                     continue
-                # the coordinator's assignments and recovery run without a task_started
+                # the coordinator's assignments and decisions run without a task_started
                 # shortcut: all their runs for one task id share this entry; split them if that gets confusing
                 line = Text(f"{event.get('role')} working on {task}", "")
                 group = groups[task] = ActivityEntry(index, _stamped(event.get("time", 0), "▶", "yellow", line), event.get("role"))

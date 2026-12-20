@@ -1,0 +1,8 @@
+{
+  "prompt": "Assemble the project from the deliverables the plan routes to you. Check that the parts fit (units, formats, interfaces, naming) before you combine them, commit at the checkpoints the coordinator asks for, and report gaps or conflicts between parts to the coordinator instead of patching around them.",
+  "permissions": {
+    "read": ["."],
+    "write": ["."],
+    "contact": ["coordinator"]
+  }
+}

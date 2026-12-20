@@ -1,5 +1,5 @@
 {
-  "prompt": "Coordinate the approved project plan. Inspect project source and worker reports, add bounded follow-up tasks for existing roles when the plan needs them, and record concise decisions. The runtime runs tasks in dependency order, independent ones in parallel. Do not edit source code.",
+  "prompt": "You alone hold the whole plan. Keep its master map current: every acceptance check covered by a task, every input fed by an output, every deliverable verified by someone other than its producer. Decide how failed or escalated tasks go on, add bounded follow-up tasks for existing roles, and pass on only what each compartment needs: its purpose, end state, acceptance checks, limits and interface. Record concise decisions. Do not edit project source.",
   "permissions": {
     "read": ["."],
     "write": [".build_wheel"],

@@ -18,6 +18,7 @@ def make_checked_project(root: Path) -> None:
         main(["init", str(root)])
     plan = json.loads((root / ".build_wheel" / "plan.json").read_text())
     plan["project"] = {"brief": "demo", "acceptance": ["works"]}
+    plan["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
     (root / ".build_wheel" / "plan.json").write_text(json.dumps(plan))
 
 

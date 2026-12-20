@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,11 +12,10 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
-from .models import Plan, Role, Task, ancestors, covers, effective_role, task_problem
-from .plan import PLAN_DIR
+from .models import PLAN_DIR, Plan, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, out_dir, task_problem
 from .runner import (
     ASSIGN_PREFIX,
-    RECOVERY_PREFIX,
+    DECISION_PREFIX,
     RERUN_PREFIX,
     REVIEW_PREFIX,
     AgentRequest,
@@ -26,6 +26,7 @@ from .runner import (
     marker_values,
     parse_assignments,
     parse_blocked,
+    parse_escalation,
     parse_messages,
     parse_review,
     parse_task_requests,
@@ -33,17 +34,22 @@ from .runner import (
 )
 
 
-MAX_ATTEMPTS = 3  # runs of one task per start; after that the run fails instead of looping through recovery
+MAX_ATTEMPTS = 3  # runs of one task per start; after that the run fails instead of looping through the coordinator
 REPORT_CHARS = 4000  # the tail of a worker's report that its reviewer sees; the work itself is in the project
 
 
 class GraphState(TypedDict, total=False):
-    current: str | None  # a failed task waiting for the recovery role
+    current: str | None  # a failed or escalated task waiting for the coordinator's decision
     completed: list[str]
     pending: list[str]
     blocked: list[str]  # tasks waiting for a person; only tasks that depend on them wait too
     status: str
     failure: str
+
+
+def _stops(output: str) -> bool:
+    """Whether an agent stopped the task for a person or for the coordinator."""
+    return bool(parse_blocked(output) or parse_escalation(output))
 
 
 class MessageStore:
@@ -65,7 +71,6 @@ class MessageStore:
                 "recipient": message.recipient,
                 "body": message.body,
                 "type": message.message_type,
-                "collaboration_id": message.collaboration_id,
                 "in_reply_to": message.in_reply_to,
                 "artifact_refs": list(message.artifact_refs),
             }
@@ -73,24 +78,18 @@ class MessageStore:
         atomic_json_write(self.path, messages)  # a crash mid-write must not corrupt every inbox
         return message
 
-    def count(self, collaboration_id: str) -> int:
-        return sum(item.get("collaboration_id") == collaboration_id for item in self.load())
-
-    def for_role(self, role: str, collaboration_id: str | None = None) -> tuple[list[Message], list[Message]]:
-        """(earlier, new): messages to `role` in the collaboration, plus unscoped messages."""
+    def for_role(self, role: str) -> tuple[list[Message], list[Message]]:
+        """(earlier, new): messages to `role`."""
         earlier: list[Message] = []
         new: list[Message] = []
         for item in self.load():
             if item["recipient"] != role:
-                continue
-            if collaboration_id is not None and item.get("collaboration_id") not in (None, collaboration_id):
                 continue
             message = Message(
                 sender=item["sender"],
                 recipient=item["recipient"],
                 body=item["body"],
                 message_type=item.get("type", "message"),
-                collaboration_id=item.get("collaboration_id"),
                 in_reply_to=item.get("in_reply_to"),
                 artifact_refs=tuple(item.get("artifact_refs", [])),
                 message_id=item.get("message_id"),
@@ -98,7 +97,7 @@ class MessageStore:
             (earlier if item.get("read") else new).append(message)
         return earlier, new
 
-    def mark_read(self, role: str, count: int, collaboration_id: str | None = None) -> None:
+    def mark_read(self, role: str, count: int) -> None:
         """Mark the first shown unread messages to `role` read."""
         if not count:
             return
@@ -107,8 +106,6 @@ class MessageStore:
             if not count:
                 break  # later messages arrived while the task ran; its next task must see them
             if item["recipient"] != role or item.get("read"):
-                continue
-            if collaboration_id is not None and item.get("collaboration_id") not in (None, collaboration_id):
                 continue
             item["read"] = True
             count -= 1
@@ -132,6 +129,8 @@ class RunEngine:
         self.iterations: list[dict] = []  # each rerun: its gate, where it went back to, why, and the tasks it reset
         self.proposal: dict | None = None  # a rerun waiting for a person to approve or reject it
         self.reset_at: dict[str, int] = {}  # task id -> iteration that last reset it; older runs of it are superseded
+        self.notes: dict[str, list[str]] = {}  # task id -> the coordinator's guidance for its next attempts
+        self.added_depends: dict[str, list[str]] = {}  # task id -> tasks the coordinator made it wait for
 
     def _iteration(self) -> int:
         return len(self.iterations) + 1
@@ -149,6 +148,12 @@ class RunEngine:
                 self.tasks[task_id] = replace(self.tasks[task_id], role=role)
         self.iterations = list(persisted.get("iterations", []))
         self.proposal = persisted.get("proposal")
+        self.notes = {task_id: list(notes) for task_id, notes in persisted.get("notes", {}).items()}
+        self.added_depends = {task_id: list(extra) for task_id, extra in persisted.get("added_depends", {}).items()}
+        for task_id, extra in self.added_depends.items():
+            if task_id in self.tasks:
+                task = self.tasks[task_id]
+                self.tasks[task_id] = replace(task, depends_on=tuple(dict.fromkeys((*task.depends_on, *extra))))
         pending = [task_id for task_id in self.tasks if task_id not in completed]
         blocked = [self.proposal["gate"]] if self.proposal else []  # it waits for a person's decision, not a rerun
         return {"current": None, "completed": completed, "pending": pending, "blocked": blocked, "status": "running"}
@@ -167,6 +172,8 @@ class RunEngine:
                 "iteration": self._iteration(),
                 "iterations": self.iterations,
                 "proposal": self.proposal,
+                "notes": self.notes,
+                "added_depends": self.added_depends,
                 "updated_at": time.time(),
             }
         )
@@ -220,19 +227,57 @@ class RunEngine:
         role = effective_role(self.plan.roles[task.role], task)
         used = {instance for other, _, _, instance in self.running.values() if other.role == task.role}
         instance = min(set(range(1, role.instances + 1)) - used)
-        earlier, new = self.messages.for_role(task.role, task.collaboration_id)
+        earlier, new = self.messages.for_role(task.role)
         rerun = next((item for item in reversed(self.iterations) if task.id in item["reset"]), None)
+        out = self.project_root / out_dir(task.role, task.id)
         if rerun:
-            task = replace(
-                task,
-                prompt=f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
-                f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded. "
-                "Keep them for the record, put the new results alongside, and say what changed.\n\n" + task.prompt,
-            )
+            kept = out.with_name(f"{task.id}.before-iteration-{rerun['iteration']}")
+            if out.exists() and not kept.exists():
+                out.rename(kept)  # declared outputs keep their names, so the superseded ones move aside
+            if is_core(role):
+                preface = (
+                    f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
+                    f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded. "
+                    "Keep them for the record, put the new results alongside, and say what changed."
+                )
+            else:  # a compartment hears only the note, not which gate objected or why
+                preface = (
+                    f"This task runs again; its earlier results are superseded and kept in {out.name}.before-iteration-{rerun['iteration']}. "
+                    + (rerun.get("note") or "Redo it and say what changed.")
+                )
+            task = replace(task, prompt=f"{preface}\n\n{task.prompt}")
+        if self.notes.get(task.id):
+            guidance = "\n".join(f"- {note}" for note in self.notes[task.id])
+            task = replace(task, prompt=f"Guidance from the coordinator for this attempt:\n{guidance}\n\n{task.prompt}")
+        missing = self._stage(task)
         request = self._request_for(task, role, task.prompt, instance=instance)
-        request = replace(request, prompt=prompt_for(request, role, new, earlier))
+        request = replace(request, prompt=prompt_for(request, role, new, earlier, self._inputs(task)))
         self.store.activity.emit("task_started", role=task.role, task=task.id, instance=instance if role.instances > 1 else None)
-        self.running[self.pool.submit(self._run_task, request, role)] = (self.tasks[task.id], len(new), self._iteration(), instance)
+        work = (lambda: (AgentResult(1, "", missing), [])) if missing else (lambda: self._run_task(request, role))
+        self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance)
+
+    def _inputs(self, task: Task) -> dict[str, str]:
+        """Each input file of the task and what it contains, as its producer declared."""
+        return {name: self.tasks[source].outputs[name] for source, names in task.inputs.items() for name in names}
+
+    def _stage(self, task: Task) -> str | None:
+        """Copy the task's inputs into its cell, without saying where they came from. Returns what's missing, if anything."""
+        inbox = self.project_root / in_dir(task.role, task.id)
+        shutil.rmtree(inbox, ignore_errors=True)
+        inbox.mkdir(parents=True)
+        (self.project_root / out_dir(task.role, task.id)).mkdir(parents=True, exist_ok=True)
+        missing = []
+        for source, names in task.inputs.items():
+            for name in names:
+                origin, target = self.project_root / out_dir(self.tasks[source].role, source) / name, inbox / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if origin.is_dir():
+                    shutil.copytree(origin, target)
+                elif origin.exists():
+                    shutil.copy2(origin, target)
+                else:
+                    missing.append(f"{source}/{name}")
+        return f"inputs missing upstream: {', '.join(missing)}" if missing else None
 
     def _run_agent(self, request: AgentRequest, role: Role) -> AgentResult:
         try:
@@ -241,6 +286,17 @@ class RunEngine:
             return AgentResult(1, "", f"runner error: {exc!r}")
 
     def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult]]:
+        """Do the task, reviewed if it has a review, then check that it delivered every declared output."""
+        result, reviews = self._work(request, role)
+        task = request.task
+        if result.ok and not any(_stops(item.output) for item in (result, *reviews)):
+            out = self.project_root / out_dir(task.role, task.id)
+            missing = [name for name in task.outputs if not (out / name).exists()]
+            if missing:
+                return AgentResult(1, result.output, f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"), reviews
+        return result, reviews
+
+    def _work(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult]]:
         """Run the task's agent and, when the task has a review, its reviewer, round after round until a pass.
 
         Rounds are unlimited. The worker keeps its session, so it revises with its own context; the reviewer has one
@@ -251,22 +307,24 @@ class RunEngine:
         task, review = request.task, request.task.review
         if review is None:
             return result, []
-        reviewer = self.plan.roles[review.by]
         outputs: list[str] = [result.output]
         reviews: list[AgentResult] = []
         round_number = 0
-        while result.ok and not parse_blocked(result.output):
+        while result.ok and not _stops(result.output):
             round_number += 1
             report = result.output.strip()[-REPORT_CHARS:] or "(no report)"
-            asked = Task(task.id, review.by, self._review_prompt(task, round_number, report), collaboration_id=task.collaboration_id)
+            asked = Task(task.id, review.by, self._review_prompt(task, round_number, report))
+            reviewer = effective_role(self.plan.roles[review.by], asked)
+            # the reviewer sees the deliverables, and nothing else of the worker's cell
+            reviewer = replace(reviewer, permissions=replace(reviewer.permissions, read=(*reviewer.permissions.read, out_dir(task.role, task.id))))
             verdict_request = self._request_for(asked, reviewer, asked.prompt, session=f"{self.run_id}-{review.by}-review-{task.id}")
             verdict_result = self._run_agent(replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [])), reviewer)
             reviews.append(verdict_result)
             joined = "\n".join(outputs)
             if not verdict_result.ok:
                 return AgentResult(verdict_result.exit_code, joined, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews
-            if parse_blocked(verdict_result.output):
-                return AgentResult(0, joined, ""), reviews  # the caller blocks the task on the reviewer's reason
+            if _stops(verdict_result.output):
+                return AgentResult(0, joined, ""), reviews  # the caller blocks or escalates the task on the reviewer's reason
             verdict = parse_review(verdict_result.output)
             if verdict is None:
                 return AgentResult(1, joined, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews
@@ -279,7 +337,7 @@ class RunEngine:
                 return AgentResult(1, joined, f"stopped after review round {round_number}"), reviews
             revision = replace(task, prompt=self._revision_prompt(task, round_number, verdict[1]))
             revision_request = replace(request, task=revision)
-            result = self._run_agent(replace(revision_request, prompt=prompt_for(revision_request, role, [], [])), role)
+            result = self._run_agent(replace(revision_request, prompt=prompt_for(revision_request, role, [], [], self._inputs(task))), role)
             outputs.append(result.output)
         return AgentResult(result.exit_code, "\n".join(outputs), result.error), reviews
 
@@ -288,7 +346,8 @@ class RunEngine:
         return (
             f"Review round {round_number} of task {task.id!r}, done by {task.role}.\n\n"
             f"Their task:\n{task.prompt}\n\nTheir report:\n{report}\n\n{criteria}"
-            "Check the actual work in the project, not only the report, and do not change it yourself. "
+            f"Check the actual work (its deliverables in {out_dir(task.role, task.id)}, and the project files you can read), "
+            "not only the report, and do not change it yourself. "
             "If there is nothing for you to review, pass it.\n"
             "End with one line exactly in this form; on revise, say what must change, specifically enough to act on:\n"
             f'{REVIEW_PREFIX}{{"verdict":"pass|revise","notes":"what must change"}}'
@@ -324,7 +383,6 @@ class RunEngine:
         roles = "\n".join(
             f"- {name}" + (f" ({role.instances} instances)" if role.instances > 1 else "") + f": {role.prompt} Writes: {list(role.permissions.write)}"
             for name, role in self.plan.roles.items()
-            if name != "recovery"
         )
         listing = "\n".join(f"- {task.id}: {task.prompt}" + (f" Writes: {list(task.write)}" if task.write else "") for task in tasks)
         prompt = (
@@ -343,10 +401,8 @@ class RunEngine:
                 problem = result.error or f"agent exited with status {result.exit_code}"
             elif role is None:
                 problem = "no role chosen"
-            elif role == "recovery":
-                problem = "recovery only decides on failures"
             else:
-                problem = task_problem(assigned, self.plan.roles, self.plan.collaborations)
+                problem = task_problem(assigned, self.plan.roles)
             if problem:
                 state["blocked"].append(task.id)
                 self.store.activity.emit(
@@ -361,15 +417,18 @@ class RunEngine:
             self.store.activity.emit("task_assigned", role=role, task=task.id, detail="by the coordinator")
         self._persist(state)
 
-    def _rerun(self, state: GraphState, gate: str, target: str, reason: str) -> None:
+    def _rerun(self, state: GraphState, gate: str, target: str, reason: str, note: str = "") -> None:
         """Start a new iteration: `target` and every task after it run again. Nothing is deleted; history is kept."""
         before = ancestors(self.tasks.values())
         reset = {target} | {task_id for task_id, upstream in before.items() if target in upstream}
         iteration = self._iteration() + 1
-        self.iterations.append({"iteration": iteration, "gate": gate, "from": target, "reason": reason, "reset": sorted(reset), "time": time.time()})
+        self.iterations.append(
+            {"iteration": iteration, "gate": gate, "from": target, "reason": reason, "note": note, "reset": sorted(reset), "time": time.time()}
+        )
         self.reset_at.update(dict.fromkeys(reset, iteration))
         for task_id in reset:
             self.failures.pop(task_id, None)
+            self.notes.pop(task_id, None)  # guidance for the superseded attempt
         state["completed"] = [task_id for task_id in state["completed"] if task_id not in reset]
         state["pending"] = [task_id for task_id in self.tasks if task_id not in state["completed"]]
         state["blocked"] = [task_id for task_id in state["blocked"] if task_id not in reset]
@@ -381,7 +440,7 @@ class RunEngine:
         gate = proposal["gate"]
         state["blocked"] = [task_id for task_id in state["blocked"] if task_id != gate]
         if decision == "approve":
-            self._rerun(state, gate, proposal["from"], proposal["reason"])
+            self._rerun(state, gate, proposal["from"], proposal["reason"], proposal.get("note", ""))
         else:
             state["completed"].append(gate)
             state["pending"] = [task_id for task_id in state["pending"] if task_id != gate]
@@ -394,31 +453,8 @@ class RunEngine:
             self.store.activity.emit("marker_rejected", role=task.role, task=task.id, detail=reason)
 
     def _record_messages(self, result: AgentResult, task: Task, role: Role) -> None:
-        messages, rejected = parse_messages(
-            result.output,
-            task.role,
-            role.permissions.contact,
-            task.collaboration_id,
-        )
+        messages, rejected = parse_messages(result.output, task.role, role.permissions.contact)
         for message in messages:
-            collaboration_id = message.collaboration_id or task.collaboration_id
-            if collaboration_id is not None:
-                collaboration = self.plan.collaborations.get(collaboration_id)
-                if collaboration is None:
-                    rejected = (*rejected, f"unknown collaboration {collaboration_id!r}")
-                    continue
-                if message.recipient not in collaboration.participants:
-                    rejected = (*rejected, f"{message.recipient!r} is not a participant in collaboration {collaboration_id!r}")
-                    continue
-                if self.messages.count(collaboration_id) >= collaboration.max_messages:
-                    self.store.activity.emit(
-                        "collaboration_limit",
-                        role=task.role,
-                        task=task.id,
-                        detail=f"message limit reached for {collaboration_id}",
-                    )
-                    continue
-                message = replace(message, collaboration_id=collaboration_id)
             message = self.messages.add(message)
             self.store.activity.emit(
                 "message_sent",
@@ -426,7 +462,6 @@ class RunEngine:
                 task=task.id,
                 to=message.recipient,
                 detail=message.body,
-                collaboration_id=message.collaboration_id,
                 message_id=message.message_id,
             )
         self._reject(task, rejected)
@@ -447,16 +482,18 @@ class RunEngine:
             for review in reviews:
                 self._record_messages(review, replace(task, role=task.review.by), self.plan.roles[task.review.by])
         blocked = parse_blocked(result.output) or next(filter(None, (parse_blocked(review.output) for review in reviews)), None)
-        rerun = first_marker(result.output, RERUN_PREFIX, "from") if task.gate and result.ok and not blocked else None
+        escalated = None if blocked else parse_escalation(result.output) or next(filter(None, (parse_escalation(review.output) for review in reviews)), None)
+        rerun = first_marker(result.output, RERUN_PREFIX, "from") if task.gate and result.ok and not (blocked or escalated) else None
         if rerun:
             target, reason = rerun["from"], str(rerun.get("reason") or "").strip() or "no reason given"
+            note = str(rerun.get("note") or "").strip()
             if target not in task.gate.may_rerun_from or target not in ancestors(self.tasks.values()).get(task_id, ()):
                 self._reject(task, (f"rerun target {target!r} is not one of {list(task.gate.may_rerun_from)} upstream of {task_id!r}",))
                 rerun = None
-        if result.ok or blocked:
-            self.messages.mark_read(task.role, shown, task.collaboration_id)  # a failed attempt is shown them again
+        if result.ok or blocked or escalated:
+            self.messages.mark_read(task.role, shown)  # a failed attempt is shown them again
         if rerun and task.gate.approve == "human":
-            self.proposal = {"gate": task_id, "from": target, "reason": reason}
+            self.proposal = {"gate": task_id, "from": target, "reason": reason, **({"note": note} if note else {})}
             state["blocked"].append(task_id)
             self.store.activity.emit(
                 "task_blocked",
@@ -465,45 +502,34 @@ class RunEngine:
                 detail=f"approve going back to {target!r} ({reason}): build-wheel approve, or build-wheel reject to keep the results",
             )
         elif rerun:
-            self._rerun(state, task_id, target, reason)
+            self._rerun(state, task_id, target, reason, note)
         elif blocked:
-            # Only a person can unblock it, so recovery and retries would only spend agent time; `start` reruns the task.
+            # Only a person can unblock it, so the coordinator and retries would only spend agent time; `start` reruns the task.
             state["blocked"].append(task_id)
             self.store.activity.emit("task_blocked", role=task.role, task=task.id, detail=blocked)
-        elif result.ok:
-            new_tasks, rejected = parse_task_requests(
-                result.output,
-                task.role,
-                tuple(self.plan.roles),
-                set(self.tasks),
-                tuple(self.plan.collaborations),
-            )
+        elif result.ok and not escalated:
+            new_tasks, rejected = parse_task_requests(result.output, task.role, tuple(self.plan.roles), set(self.tasks))
             self._reject(task, rejected)
-            for new_task in new_tasks:
-                dependencies = new_task.depends_on if task.id in new_task.depends_on else (*new_task.depends_on, task.id)
-                new_task = replace(new_task, depends_on=dependencies, collaboration_id=new_task.collaboration_id or task.collaboration_id)
-                problem = task_problem(new_task, self.plan.roles, self.plan.collaborations)
-                if problem:
-                    self._reject(task, (problem,))
-                    continue
-                self.tasks[new_task.id] = new_task
-                state.setdefault("pending", []).append(new_task.id)
-                self.store.activity.emit("task_created", role=new_task.role, task=new_task.id, detail=f"by {task.role}")
+            self._add_tasks(
+                state,
+                [replace(item, depends_on=item.depends_on if task.id in item.depends_on else (*item.depends_on, task.id)) for item in new_tasks],
+                task,
+            )
             state.setdefault("completed", []).append(task_id)
             state["pending"] = [item for item in state.get("pending", []) if item != task_id]
             self.store.activity.emit("task_completed", role=task.role, task=task.id)
         else:
-            failure = result.error or f"agent exited with status {result.exit_code}"
+            failure = f"escalated: {escalated}" if escalated else result.error or f"agent exited with status {result.exit_code}"
             self.failures[task_id] = self.failures.get(task_id, 0) + 1
             gave_up = self.failures[task_id] >= MAX_ATTEMPTS
             if gave_up:
                 failure += f" (gave up after {MAX_ATTEMPTS} attempts)"
             if state["status"] != "running":
-                pass  # the run is already winding down, so no recovery
+                pass  # the run is already winding down, so no decision
             elif gave_up:
                 state["status"] = "failed"  # start nothing new; the running tasks finish
             elif self.store.stop_requested():
-                state["status"] = "stopped"  # stop means after the running tasks, so skip the recovery agent
+                state["status"] = "stopped"  # stop means after the running tasks, so skip the coordinator's decision
             else:
                 state["current"] = task_id
             state["failure"] = failure
@@ -511,46 +537,75 @@ class RunEngine:
         self._persist(state)
         return state
 
+    def _add_tasks(self, state: GraphState, tasks: list[Task], creator: Task) -> None:
+        """Add the coordinator's new tasks that fit the roles and the outputs upstream of them; log the rest."""
+        pool = {**self.tasks, **{task.id: task for task in tasks}}
+        before = ancestors(pool.values())
+        for task in tasks:
+            problem = task_problem(task, self.plan.roles) or interface_problem(task, pool, before.get(task.id, set()))
+            if problem:
+                self._reject(creator, (problem,))
+                continue
+            self.tasks[task.id] = task
+            state.setdefault("pending", []).append(task.id)
+            self.store.activity.emit("task_created", role=task.role, task=task.id, detail=f"by {creator.role}")
+
     def _recover(self, state: GraphState) -> GraphState:
-        """Ask the recovery role whether to retry the failed task. Other agents keep running meanwhile."""
-        failed_task = self.tasks[state["current"]]
+        """Ask the coordinator how a failed or escalated task goes on. Other agents keep running meanwhile."""
+        failed = self.tasks[state["current"]]
         state["current"] = None
-        recovery_role = self.plan.roles.get("recovery")
-        if recovery_role is None:
+        coordinator = self.plan.roles.get("coordinator")
+        if coordinator is None:
             state["status"] = "failed"
             return state
-        recovery_task = Task(
-            id=f"recovery-{failed_task.id}",
-            role="recovery",
-            prompt=(
-                f"Worker role {failed_task.role!r} failed task {failed_task.id!r}.\n"
-                f"Failure: {state.get('failure', 'unknown')}\n"
-                "Return one line: BUILD_WHEEL_RECOVERY {\"action\":\"continue\"} "
-                "or BUILD_WHEEL_RECOVERY {\"action\":\"stop\"}."
-            ),
+        notes = "\n".join(f"- {note}" for note in self.notes.get(failed.id, [])) or "(none)"
+        prompt = (
+            f"Task {failed.id!r}, done by {failed.role}, needs your decision: {state.get('failure', 'unknown')}\n\n"
+            f"Its prompt:\n{failed.prompt}\n\nNotes you gave it before:\n{notes}\n\n"
+            "Decide how it goes on, and emit one line exactly in one of these forms:\n"
+            f'{DECISION_PREFIX}{{"action":"retry","note":"what the worker is told for its next attempt","after":[]}}\n'
+            f'{DECISION_PREFIX}{{"action":"human","reason":"the exact action a person must take"}}\n'
+            f'{DECISION_PREFIX}{{"action":"stop","reason":"why the run cannot go on"}}\n'
+            'When another role must fix something before the retry, add a task for it and list its id in "after". '
+            "The worker sees the note and nothing else of this decision, so give it what its task needs and keep the rest of the plan out."
         )
-        earlier, new = self.messages.for_role("recovery")
-        request = self._request_for(recovery_task, recovery_role, recovery_task.prompt)
-        request = replace(request, prompt=prompt_for(request, recovery_role, new, earlier))
-        result = self._run_agent(request, recovery_role)
-        self._record_messages(result, recovery_task, recovery_role)
+        asked = Task(f"decide-{failed.id}", "coordinator", prompt)
+        role = effective_role(coordinator, asked)
+        request = self._request_for(asked, role, prompt, session=f"{self.run_id}-coordinator-decide")
+        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [])), role)
+        self._record_messages(result, asked, role)
         if not result.ok:
             state["status"] = "failed"
-            self.store.activity.emit("recovery_failed", role="recovery", task=failed_task.id, detail=result.error)
+            self.store.activity.emit("decision_failed", role="coordinator", task=failed.id, detail=result.error)
             self._persist(state)
             return state
-        self.messages.mark_read("recovery", len(new))
-        action = "continue"
-        for line, value in marker_values(result.output, RECOVERY_PREFIX):
-            if isinstance(value, dict) and value.get("action") in ("continue", "stop"):
-                action = value["action"]
+        new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))
+        self._reject(asked, rejected)
+        self._add_tasks(state, list(new_tasks), asked)
+        decision = {"action": "retry"}  # a coordinator that gives no valid decision lets the worker try again
+        for line, value in marker_values(result.output, DECISION_PREFIX):
+            if isinstance(value, dict) and value.get("action") in ("retry", "human", "stop"):
+                decision = value
                 break
-            self._reject(recovery_task, (f"action must be continue or stop: {line}",))
-        if action == "stop":
+            self._reject(asked, (f"action must be retry, human or stop: {line}",))
+        text = {key: str(decision.get(key) or "").strip() for key in ("note", "reason")}
+        if decision["action"] == "stop":
             state["status"] = "failed"
-            self.store.activity.emit("recovery_stopped", role="recovery", task=failed_task.id)
+            self.store.activity.emit("decision_stopped", role="coordinator", task=failed.id, detail=text["reason"])
+        elif decision["action"] == "human":
+            state["blocked"].append(failed.id)
+            self.store.activity.emit("task_blocked", role=failed.role, task=failed.id, detail=text["reason"] or state.get("failure", ""))
         else:
-            self.store.activity.emit("recovery_retry", role="recovery", task=failed_task.id)
+            before = ancestors(self.tasks.values())
+            after = [item for item in decision.get("after", []) if isinstance(item, str)] if isinstance(decision.get("after"), list) else []
+            valid = [item for item in after if item in self.tasks and failed.id not in before.get(item, set()) | {item}]
+            self._reject(asked, tuple(f"can't make {failed.id!r} wait for {item!r}: unknown, or it waits for {failed.id!r}" for item in after if item not in valid))
+            if valid:
+                self.added_depends[failed.id] = list(dict.fromkeys((*self.added_depends.get(failed.id, []), *valid)))
+                self.tasks[failed.id] = replace(failed, depends_on=tuple(dict.fromkeys((*failed.depends_on, *valid))))
+            if text["note"]:
+                self.notes.setdefault(failed.id, []).append(text["note"])
+            self.store.activity.emit("decision_retry", role="coordinator", task=failed.id, detail=text["note"])
         self._persist(state)
         return state
 
