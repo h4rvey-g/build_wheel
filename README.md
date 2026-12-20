@@ -172,8 +172,17 @@ latest update. `Deciding` means the coordinator is handling an escalation;
   to the left pane.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
-`a` approve or `n` reject a proposed rerun, `e` edit the plan. Starting,
-stopping, and deciding take two presses. Runner output goes to
+`a` approve or `n` reject a proposed rerun, `e` edit the plan, `m` set the
+model and thinking level of the selected role. Starting, stopping, and
+deciding take two presses.
+
+`m` writes `runtime.overrides.<role>` in the plan, for example
+`{"model": "opus", "thinking": "high"}`; an empty model or `default` thinking
+falls back to `runtime.model` and the CLI's own setting. It works during a run:
+the next agent the role starts uses it, and agents already running keep theirs.
+build_wheel passes the level as `--thinking` to pi, `--effort` to Claude Code,
+and `-c model_reasoning_effort` to Codex; `check` rejects a level the role's CLI
+doesn't take. Other CLIs get neither model nor thinking level. Runner output goes to
 `.build_wheel/runner.log`. pi transcripts go
 to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
 Code and Codex transcripts go to their usual storage.

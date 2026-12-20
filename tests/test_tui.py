@@ -7,7 +7,7 @@ from unittest import mock
 
 from build_wheel.activity import RunStore
 from build_wheel.models import Plan
-from build_wheel.plan import plan_path, save_plan, template_plan
+from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
 from build_wheel.tui import BuildWheelApp, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
 
 
@@ -330,6 +330,28 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("instance working", str(app.query_one("#detail-body").render()))
                     await pilot.press("r")
                     self.assertEqual(app.query_one("#tasks").border_title, "Run order")
+
+    async def test_m_sets_the_selected_roles_model_and_thinking_level_during_the_run(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.press("r", "down")  # coordinator
+                self.assertTrue(app.check_action("runtime", ()))
+                await pilot.press("m")
+                self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · pi")
+                app.refresh_view()  # the timer keeps firing under the dialog
+                await pilot.press("o", "p", "u", "s", "x", "backspace", "tab", "down", "down", "down", "down")
+                self.assertFalse(app.check_action("stop", ()))  # keys in the dialog never reach the run
+                await pilot.press("enter")
+                self.assertEqual(load_plan(plan_path(root)).role_runtime, {"coordinator": {"model": "opus", "thinking": "medium"}})
+                self.assertIn("pi · opus · thinking medium", str(app.query_one("#detail-body").render()))
+                self.assertFalse((root / ".build_wheel" / "stop.request").exists())
+                await pilot.press("m", "escape")
+                self.assertIn("thinking medium", str(app.query_one("#detail-body").render()))
+                await pilot.press("r", "up", "up")  # project row: no role
+                self.assertFalse(app.check_action("runtime", ()))
 
     async def test_a_crashed_run_offers_continue(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):

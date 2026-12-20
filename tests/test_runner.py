@@ -84,6 +84,21 @@ class RunnerTests(unittest.TestCase):
             step = json.loads((root / ".build_wheel" / "activity.jsonl").read_text())
             self.assertEqual((step["event"], step["role"], step["task"], step["detail"]), ("agent_tool", "worker", "task", "bash make test"))
 
+    def test_each_cli_gets_the_model_and_thinking_level_in_its_own_flags(self):
+        task = Task("t", "work", "do")
+        expected = {
+            "pi": ["--model", "m", "--thinking", "high", "do"],
+            "claude": ["--model", "m", "--effort", "high", "do"],
+            "codex": ["--model", "m", "-c", "model_reasoning_effort=high", "do"],
+        }
+        for cli, tail in expected.items():
+            command = SubprocessRunner(cli, "run")._command(AgentRequest("work", task, "do", "s", model="m", cli=cli, thinking="high"), Path("/s"))
+            self.assertEqual(command[-5:], tail)
+        command = SubprocessRunner("pi", "run")._command(AgentRequest("work", task, "do", "s", cli="pi"), Path("/s"))
+        self.assertNotIn("--model", command)
+        self.assertNotIn("--thinking", command)
+        self.assertEqual(SubprocessRunner("aider", "run")._command(AgentRequest("work", task, "do", "s", model="m", cli="aider"), Path("/s")), ["aider", "do"])
+
     def test_agent_steps_show_tool_calls_words_and_errors_from_each_cli(self):
         lines = [
             {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Hel"}},

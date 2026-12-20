@@ -38,9 +38,11 @@ the questions to the user are only about what the secret contains.
    trusted, so leave them out of the questions. Leave routine implementation
    choices to the agents.
 3. Split the work as described under Splitting work, then propose one combined
-   plan: brief, acceptance checks, default coding CLI/model, how many tasks may
-   run at once (`runtime.parallel`, default 3), roles, tasks with their
-   interfaces, dependencies, and contact edges.
+   plan: brief, acceptance checks, default coding CLI/model, any role that
+   needs another CLI, model, or thinking level (`runtime.overrides.<role>`:
+   `cli`, `model`, `thinking`), how many tasks may run at once
+   (`runtime.parallel`, default 3), roles, tasks with their interfaces,
+   dependencies, and contact edges.
 4. Show every role's prompt, paths, and contacts, every task's inputs and
    outputs, and name the core roles. Point out where each prompt carries the
    confidentiality task, as described under Confidentiality in the prompts.

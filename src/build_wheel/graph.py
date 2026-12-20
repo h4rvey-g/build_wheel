@@ -12,7 +12,8 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
-from .models import PLAN_DIR, Plan, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, task_problem
+from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, task_problem
+from .plan import load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
     DECISION_PREFIX,
@@ -377,6 +378,11 @@ class RunEngine:
         self, task: Task, role: Role, prompt: str, model: str | None = None, instance: int = 1, session: str | None = None
     ) -> AgentRequest:
         runtime = self.plan.role_runtime.get(task.role, {})
+        try:  # reread, so a model or thinking level changed in the TUI reaches the next agent this run starts
+            live = load_plan(plan_path(self.project_root)).role_runtime.get(task.role, {})
+            runtime = {**runtime, "model": live.get("model"), "thinking": live.get("thinking")}
+        except PlanError:
+            pass  # missing or mid-edit: keep what the run started with
         cli = runtime.get("cli") or self.plan.default_cli
         selected_model = model if model is not None else (runtime.get("model") or self.plan.default_model)
         return AgentRequest(
@@ -387,6 +393,7 @@ class RunEngine:
             session_id=session or (f"{self.run_id}-{task.role}" if instance == 1 else f"{self.run_id}-{task.role}-{instance}"),
             model=selected_model,
             cli=cli,
+            thinking=runtime.get("thinking"),
         )
 
     def _assign(self, state: GraphState, tasks: list[Task]) -> None:

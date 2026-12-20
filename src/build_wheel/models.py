@@ -317,7 +317,7 @@ class Plan:
         for role_name, override in raw_overrides.items():
             if not isinstance(role_name, str) or not isinstance(override, dict):
                 raise PlanError("runtime.overrides must map role names to objects")
-            if any(key not in {"cli", "model"} for key in override):
+            if any(key not in {"cli", "model", "thinking"} for key in override):
                 raise PlanError(f"unsupported runtime override for role {role_name!r}")
             if any(value is not None and not isinstance(value, str) for value in override.values()):
                 raise PlanError(f"runtime override for role {role_name!r} must contain strings or null")

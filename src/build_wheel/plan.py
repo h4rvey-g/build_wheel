@@ -5,7 +5,9 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from .activity import atomic_json_write
 from .models import PLAN_DIR, Plan, PlanError, Role, ancestors, covers, is_core
+from .runner import THINKING
 
 
 PLAN_FILE = "plan.json"
@@ -29,6 +31,20 @@ def load_plan(path: Path) -> Plan:
 def save_plan(path: Path, plan: Plan) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(plan.to_dict(), indent=2) + "\n")
+
+
+def set_role_runtime(root: Path, role: str, model: str | None, thinking: str | None) -> None:
+    """Set a role's model and thinking level in plan.json; None goes back to the default. The rest of the file stays."""
+    path = plan_path(root)
+    data = json.loads(path.read_text())
+    overrides = data.setdefault("runtime", {}).setdefault("overrides", {})
+    override = {key: value for key, value in {**overrides.get(role, {}), "model": model, "thinking": thinking}.items() if value}
+    if override:
+        overrides[role] = override
+    else:
+        overrides.pop(role, None)
+    Plan.from_dict(data)  # never write a plan that doesn't load
+    atomic_json_write(path, data)
 
 
 def load_preset(name: str) -> Role:
@@ -71,6 +87,11 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     untaken = [f"{task.id}/{name}" for task in plan.tasks for name in task.outputs if (task.id, name) not in taken]
     if untaken:
         findings.append(("warning", f"no task takes these outputs as input, so they reach only core roles: {', '.join(untaken)}"))
+    for name, override in plan.role_runtime.items():
+        cli, level = override.get("cli") or plan.default_cli, override.get("thinking")
+        if level and level not in THINKING.get(cli, ()):
+            choices = f"; use one of {', '.join(THINKING[cli])}" if cli in THINKING else ""
+            findings.append(("error", f"{name}: {cli} takes no thinking level {level!r}{choices}"))
     if "coordinator" not in plan.roles:
         findings.append(("warning", "no coordinator, so any failed or escalated task ends the run"))
     unassigned = [task.id for task in plan.tasks if task.role is None]

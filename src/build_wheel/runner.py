@@ -81,6 +81,7 @@ class AgentRequest:
     session_id: str
     model: str | None = None
     cli: str = "pi"
+    thinking: str | None = None
 
 
 @dataclass(frozen=True)
@@ -533,6 +534,14 @@ def cli_state_paths(cli: str) -> tuple[Path, ...]:
     }.get(cli, ())
 
 
+# Thinking levels each CLI accepts, from its --help (codex: model_reasoning_effort). The model may support fewer.
+THINKING = {
+    "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+}
+
+
 class SubprocessRunner:
     """Run an installed coding CLI through Anthropic Sandbox Runtime."""
 
@@ -562,11 +571,12 @@ class SubprocessRunner:
             # stream-json prints as the agent works, which is what the idle watchdog counts as activity
             command = ["claude", "--print", "--verbose", "--output-format", "stream-json", prompt]
         else:
-            command = [request.cli, prompt]
-        if request.model and request.cli in {"codex", "claude"}:
-            command.insert(-1, "--model")
-            command.insert(-1, request.model)
-        return command
+            return [request.cli, prompt]  # an unknown CLI gets neither model nor thinking; check_plan reports it
+        flags = ["--model", request.model] if request.model else []
+        if request.thinking:
+            flags += {"pi": ["--thinking"], "claude": ["--effort"], "codex": ["-c"]}[request.cli]
+            flags.append(f"model_reasoning_effort={request.thinking}" if request.cli == "codex" else request.thinking)
+        return [*command[:-1], *flags, prompt]
 
     def run(self, request: AgentRequest, role: Role, project_root: Path, runtime_dir: Path) -> AgentResult:
         backend = self.sandbox

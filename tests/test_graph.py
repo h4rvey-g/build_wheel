@@ -9,7 +9,7 @@ from pathlib import Path
 from build_wheel.activity import RunStore
 from build_wheel.graph import RunEngine
 from build_wheel.models import Plan, out_dir, run_order
-from build_wheel.plan import template_plan
+from build_wheel.plan import plan_path, save_plan, set_role_runtime, template_plan
 from build_wheel.runner import CELL_RULES, CORE_RULES, AgentResult, FakeRunner
 
 
@@ -65,6 +65,22 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(result["status"], "completed")
             self.assertEqual([item.task.id for item in runner.requests], ["first", "second"])
             self.assertEqual(RunStore(root).load()["completed"], ["first", "second"])
+
+    def test_a_model_changed_during_the_run_reaches_the_next_agent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = self.make_plan()
+            save_plan(plan_path(root), plan)
+
+            class Switching(FakeRunner):
+                def run(self, request, role, project_root, runtime_dir):
+                    if request.task.id == "first":  # as if a person pressed m in the TUI while it ran
+                        set_role_runtime(root, "integrator", "opus", "high")
+                    return super().run(request, role, project_root, runtime_dir)
+
+            runner = Switching()
+            RunEngine(root, plan, runner, "run1").run()
+        self.assertEqual([(item.model, item.thinking) for item in runner.requests], [(None, None), ("opus", "high")])
 
     def test_run_order_matches_the_engine_schedule(self):
         data = template_plan()

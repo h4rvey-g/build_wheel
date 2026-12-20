@@ -4,7 +4,14 @@ import unittest
 from pathlib import Path
 
 from build_wheel.models import Plan, PlanError
-from build_wheel.plan import check_plan, load_plan, save_plan, template_plan
+from build_wheel.plan import (
+    check_plan,
+    load_plan,
+    plan_path,
+    save_plan,
+    set_role_runtime,
+    template_plan,
+)
 
 
 class PlanTests(unittest.TestCase):
@@ -162,6 +169,28 @@ class PlanTests(unittest.TestCase):
         broken["tasks"] = [{"id": "check", "prompt": "check"}]
         with self.assertRaisesRegex(PlanError, "need a coordinator"):
             Plan.from_dict(broken)
+
+    def test_a_role_model_and_thinking_level_are_set_cleared_and_checked_against_its_cli(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["runtime"]["overrides"] = {"qa": {"cli": "claude"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_plan(plan_path(root), Plan.from_dict(data))
+            set_role_runtime(root, "qa", "opus", "max")
+            set_role_runtime(root, "integrator", "gpt", None)
+            self.assertEqual(load_plan(plan_path(root)).role_runtime, {"qa": {"cli": "claude", "model": "opus", "thinking": "max"}, "integrator": {"model": "gpt"}})
+            set_role_runtime(root, "integrator", None, None)
+            set_role_runtime(root, "qa", None, "low")
+            plan = load_plan(plan_path(root))
+            self.assertEqual(plan.role_runtime, {"qa": {"cli": "claude", "thinking": "low"}})
+            with self.assertRaises(PlanError):
+                set_role_runtime(root, "nobody", "m", None)
+            self.assertEqual(load_plan(plan_path(root)), plan)  # a rejected change writes nothing
+            data["runtime"]["overrides"] = {"qa": {"cli": "claude", "thinking": "off"}, "integrator": {"cli": "aider", "thinking": "high"}}
+            errors = [message for level, message in check_plan(Plan.from_dict(data), root) if level == "error"]
+        self.assertIn("qa: claude takes no thinking level 'off'; use one of low, medium, high, xhigh, max", errors)
+        self.assertIn("integrator: aider takes no thinking level 'high'", errors)
 
 
 if __name__ == "__main__":

@@ -14,14 +14,16 @@ from typing import Any
 from rich.style import Style
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import DescendantBlur, DescendantFocus
-from textual.widgets import DataTable, Footer, Static, Tree
+from textual.screen import ModalScreen
+from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static, Tree
 
 from .activity import RunStore
 from .cli import LaunchError, decide, launch
 from .models import Plan, PlanError, Task, ancestors, effective_role, manual_dir, run_order
-from .plan import check_plan, load_plan, plan_path
+from .plan import check_plan, load_plan, plan_path, set_role_runtime
+from .runner import THINKING
 
 TASK_STYLE = {
     "done": ("✓", "green"),
@@ -338,6 +340,12 @@ def role_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
     return rows
 
 
+def _runtime_line(plan: Plan, role: str) -> str:
+    runtime = plan.role_runtime.get(role, {})
+    line = f"{runtime.get('cli') or plan.default_cli} · {runtime.get('model') or plan.default_model or 'default model'}"
+    return line + (f" · thinking {runtime['thinking']}" if runtime.get("thinking") else "")
+
+
 def render_role(view: RunView, name: str) -> Text:
     plan = view.plan
     role = plan.roles[name]
@@ -346,6 +354,7 @@ def render_role(view: RunView, name: str) -> Text:
     mine = [item for item in view.tasks if item.task.role == name]
     running = [item for item in mine if item.status == "running"]
     text.append(f"{len(running)} of {role.instances} instance{'s' * (role.instances != 1)} working", "yellow" if running else "dim")
+    text.append(f"\n{_runtime_line(plan, name)}", "dim")
     text.append(f"\n{role.prompt}\n", "")
     for item in running:
         text.append(f"\n● {_worker(item)} on {item.task.id} · {_duration(_task_time(view, item))}", "yellow")
@@ -416,7 +425,6 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(item.task.prompt)
         return text
     role = effective_role(plan.roles[item.task.role], item.task)
-    runtime = plan.role_runtime.get(item.task.role, {})
     text = Text()
     text.append(f"{item.task.id}  ", "bold")
     text.append(f"{symbol} {item.status}", color)
@@ -425,8 +433,7 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(f" {_duration(elapsed)}", color)
     if len(item.starts) > 1:
         text.append(f"  attempt {len(item.starts)}", "magenta")
-    model = runtime.get("model") or plan.default_model or "default model"
-    text.append(f"\n{_worker(item)} · {runtime.get('cli') or plan.default_cli} · {model}", "dim")
+    text.append(f"\n{_worker(item)} · {_runtime_line(plan, item.task.role)}", "dim")
     if item.task.review:
         text.append(f"\nreviewed by {item.task.review.by} until it passes", "magenta")
         for detail in item.reviews:
@@ -621,6 +628,50 @@ def initial_selection(view: RunView) -> str:
     return "project"
 
 
+class RuntimeScreen(ModalScreen[tuple[str | None, str | None] | None]):
+    """A role's model and thinking level. Enter in either field saves both; Esc cancels."""
+
+    DEFAULT_CSS = """
+    RuntimeScreen { align: center middle; }
+    #runtime { width: 60; height: auto; padding: 0 1; border: round $accent; border-title-style: bold; background: $surface; }
+    #runtime Label { margin-top: 1; text-style: bold; }
+    #runtime OptionList { height: auto; max-height: 12; }
+    #runtime .hint { color: $text-muted; margin-top: 1; }
+    """
+    BINDINGS = (("escape", "dismiss", "Cancel"),)
+
+    def __init__(self, plan: Plan, role: str):
+        super().__init__()
+        runtime = plan.role_runtime.get(role, {})
+        self.role, self.cli = role, runtime.get("cli") or plan.default_cli
+        self.model, self.thinking = runtime.get("model") or "", runtime.get("thinking") or "default"
+        self.default_model = plan.default_model or f"{self.cli}'s own default"
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="runtime"):
+            yield Label("Model")
+            yield Input(self.model, placeholder=f"empty: {self.default_model}")
+            yield Label("Thinking")
+            yield OptionList("default", *THINKING[self.cli])
+            yield Static("Enter saves · Tab next field · Esc cancels\nApplies to the next agent this role starts.", classes="hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#runtime").border_title = f"{self.role} · {self.cli}"
+        options = self.query_one(OptionList)
+        options.highlighted = next((i for i in range(options.option_count) if options.get_option_at_index(i).prompt == self.thinking), 0)
+
+    def on_input_submitted(self) -> None:
+        self._save()
+
+    def on_option_list_option_selected(self) -> None:
+        self._save()
+
+    def _save(self) -> None:
+        options = self.query_one(OptionList)
+        thinking = options.get_option_at_index(options.highlighted or 0).prompt
+        self.dismiss((self.query_one(Input).value.strip() or None, None if thinking == "default" else thinking))
+
+
 class BuildWheelApp(App[None]):
     TITLE = "build_wheel"
     CSS = """
@@ -647,6 +698,7 @@ class BuildWheelApp(App[None]):
         ("r", "show_roles", "Roles"),
         ("r", "show_tasks", "Run order"),
         ("e", "edit", "Edit plan"),
+        ("m", "runtime", "Model"),
         ("l", "activity", "Activity"),
         ("escape", "back", "Back to tasks"),
         ("f", "filter", "Filter role"),
@@ -688,6 +740,8 @@ class BuildWheelApp(App[None]):
         self.set_interval(1.0, self.refresh_view)
 
     def refresh_view(self) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return  # queries reach only the dialog; the screen catches up once it closes
         self.view = load_view(self.root)
         running = _running(self.view)
         if self.follow and running:
@@ -831,6 +885,8 @@ class BuildWheelApp(App[None]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Textual 8: True shows the key, None greys it out, False hides it."""
+        if isinstance(self.screen, ModalScreen) and any(action == binding[1] for binding in self.BINDINGS):
+            return False  # a key typed in a dialog must not start, stop or quit the run
         status = self.view.status
         running = status == "running"
         if action == "start":
@@ -846,6 +902,7 @@ class BuildWheelApp(App[None]):
             "show_roles": not self.roles_page and self.view.plan is not None,
             "show_tasks": self.roles_page,
             "edit": not running and plan_path(self.root).exists(),
+            "runtime": self._runtime_role() is not None,
             "filter": bool(self.view.events) and not self.activity_role and self._selected_role() is not None,
             "clear_filter": self.activity_role is not None,
             "activity": bool(self.view.events) and not isinstance(self.focused, ActivityTree),
@@ -917,6 +974,30 @@ class BuildWheelApp(App[None]):
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
         with self.suspend():
             subprocess.run([*shlex.split(editor), str(plan_path(self.root))])
+        self.refresh_view()
+
+    def _runtime_role(self) -> str | None:
+        """The role `m` sets up: the one selected or highlighted, when build_wheel knows how to pass its CLI a model."""
+        plan, role = self.view.plan, self._selected_role()
+        if plan is None or role not in plan.roles:
+            return None
+        return role if (plan.role_runtime.get(role, {}).get("cli") or plan.default_cli) in THINKING else None
+
+    def action_runtime(self) -> None:
+        role = self._runtime_role()
+        if role is not None:
+            self.push_screen(RuntimeScreen(self.view.plan, role), lambda result: self._set_runtime(role, result))
+
+    def _set_runtime(self, role: str, result: tuple[str | None, str | None] | None) -> None:
+        if result is None:
+            return
+        model, thinking = result
+        try:
+            set_role_runtime(self.root, role, model, thinking)
+        except (OSError, ValueError) as exc:  # PlanError and bad JSON are ValueErrors
+            self.notify(str(exc), severity="error")
+            return
+        self.notify(f"{role}: {model or 'default model'} · thinking {thinking or 'default'}")
         self.refresh_view()
 
     def action_filter(self) -> None:
