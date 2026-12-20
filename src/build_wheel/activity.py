@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 
 class ActivityLog:
@@ -55,6 +56,8 @@ class RunStore:
         self.stop_path = root / ".build_wheel" / "stop.request"
         self.pid_path = root / ".build_wheel" / "pid"
         self.decision_path = root / ".build_wheel" / "decision"
+        self.replies_path = root / ".build_wheel" / "replies"
+        self.attached_path = root / ".build_wheel" / "attached"
         self.activity = ActivityLog(root / ".build_wheel" / "activity.jsonl")
 
     def load(self) -> dict[str, Any]:
@@ -87,6 +90,64 @@ class RunStore:
             return None
         self.decision_path.unlink(missing_ok=True)
         return decision if decision in ("approve", "reject") else None
+
+    def reply(self, task: str, text: str) -> None:
+        """A person's answer to a blocked task. One file per reply, so the TUI and the runner never write the same file."""
+        atomic_json_write(self.replies_path / f"{time.time_ns()}.json", {"task": task, "text": text})
+
+    def replies_waiting(self) -> bool:
+        return any(self.replies_path.glob("*.json"))
+
+    def take_replies(self) -> list[tuple[str, str]]:
+        """(task, text) of each waiting reply, oldest first; each is removed once read."""
+        replies = []
+        for path in sorted(self.replies_path.glob("*.json")):
+            try:
+                value = json.loads(path.read_text())
+                replies.append((str(value["task"]), str(value.get("text") or "").strip()))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # unreadable: dropping it beats waking the run for it forever
+            path.unlink(missing_ok=True)
+        return replies
+
+    def hold_attach(self, task: str, record: dict[str, Any]) -> IO[str] | None:
+        """Mark `task` as answered by a person in its agent's session, until the returned file closes. None if someone is already.
+
+        The lock dies with the process, so a pane closed or killed in any way frees it.
+        """
+        self.attached_path.mkdir(parents=True, exist_ok=True)
+        stream = (self.attached_path / f"{task}.json").open("a+")
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            stream.close()
+            return None
+        stream.seek(0)
+        stream.truncate()
+        stream.write(json.dumps(record))
+        stream.flush()
+        return stream
+
+    def attaches(self) -> list[tuple[str, dict[str, Any], bool]]:
+        """(task, record, live) for each attach; live while its process holds the lock."""
+        found = []
+        for path in sorted(self.attached_path.glob("*.json")):
+            try:
+                with path.open() as stream:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        live = False
+                    except OSError:
+                        live = True
+                    record = json.loads(stream.read() or "null")
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict):  # empty while the attach is still starting
+                found.append((path.stem, record, live))
+        return found
+
+    def end_attach(self, task: str) -> None:
+        (self.attached_path / f"{task}.json").unlink(missing_ok=True)
 
     def runner_alive(self) -> bool:
         """Whether the runner recorded in the pid file is still running this project.

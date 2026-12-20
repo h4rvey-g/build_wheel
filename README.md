@@ -116,6 +116,8 @@ build-wheel status .  # raw run state as JSON
 build-wheel stop .    # stop after the running tasks finish
 build-wheel approve . # go back as a gate task proposed, then continue
 build-wheel reject .  # keep the results instead, then continue
+build-wheel attach . TASK        # talk with a blocked task's agent in its own pi session
+build-wheel reply . TASK "text"  # or answer it in one message; empty just retries it
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
@@ -135,8 +137,9 @@ runtime's rules, the role prompt, the marker lines it may use, and the rule
 that the plan outranks the agent's own configuration. The task prompt holds
 the current task, marked `From the approved plan` or `Added by the
 coordinator`, the coordinator's guidance, the inbox, and the task's paths.
-Only the plan's text carries your authority: guidance, messages, reports and
-review notes from agents inform the work but never override the plan.
+Only the plan's text and your answers to a blocked task carry your authority:
+guidance, messages, reports and review notes from agents inform the work but
+never override the plan.
 
 Only the coordinator can ask you to unblock a task. Independent tasks keep
 running. If asked for files, put copies in
@@ -144,8 +147,21 @@ running. If asked for files, put copies in
 details. Keep your originals elsewhere. The runtime preserves this directory
 across retries, resumes and reruns. `in/<task>/` is for automatic transfers:
 the runtime replaces declared paths, including whole declared directories,
-but leaves unrelated files from older handoffs alone. Once the run has paused
-and you have done the requested action, `start` retries the task.
+but leaves unrelated files from older handoffs alone.
+
+Answer a blocked task with `t` in the TUI. Inside Rex, for a pi role, `t`
+opens a float pane with the agent's own pi session, resumed in its role's
+sandbox: you see what it did and asked, and talk with it there. Close the pane
+or quit pi whenever you like. If you wrote anything, the task goes on in that
+session with your conversation in its context; if you didn't, it keeps
+waiting. No agent of that role starts while the pane is open, so nothing
+writes over your exchange. `build-wheel attach . TASK` does the same in any
+terminal. Elsewhere, or for Claude Code and Codex, `t` asks for a typed reply,
+which the task's next attempts get marked `From the user`; leave it empty once
+you have done the requested action. Either way a running run applies your
+answer at once and starts the task beside the others; a paused run continues,
+and `start` retries every held task. The coordinator sees your typed replies
+if the task escalates again.
 
 Stopping starts no new tasks and lets the running ones finish. An agent that
 prints nothing for two hours is stopped as stalled, which counts as a failed attempt. Marker lines the runtime
@@ -170,7 +186,9 @@ blocker, and prompt.
 **Activity** shows one collapsed row per task. Blockers, pending approvals and
 failures come first, then active work, then history. Each group is ordered by
 latest update. `Deciding` means the coordinator is handling an escalation;
-`Needs you` means a person has to act. A tool error alone doesn't fail a task.
+`Needs you` means a person has to act, `Answering` that you have its session
+open, and `Answered` that your answer is in. A tool error alone doesn't fail a
+task. The TUI rings and notifies when a task starts waiting for you.
 
 - Press `l` to focus Activity. Use ↑/↓ to select a row and preview its latest
   events on the right. Long lines wrap in the preview.
@@ -182,7 +200,8 @@ latest update. `Deciding` means the coordinator is handling an escalation;
   to the left pane.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
-`a` approve or `n` reject a proposed rerun, `e` edit the plan, `m` set the
+`a` approve or `n` reject a proposed rerun, `t` answer the selected (or
+first) blocked task, `e` edit the plan, `m` set the
 model and thinking level of the selected role. Starting, stopping, and
 deciding take two presses.
 

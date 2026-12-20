@@ -211,8 +211,12 @@ Summarize what was tried, why it failed and the smallest action the user
 must take. If the user must supply files, ask for copies in
 `.build_wheel/cells/<role>/manual/<task>/` of the affected task. Preserve the
 originals. Never use `in/<task>/` for handoffs: declared inputs there are
-refreshed on each attempt. Independent tasks keep running; `start` retries
-the held task after the person has acted.
+refreshed on each attempt. Independent tasks keep running. The person answers
+with `t` in the TUI: inside Rex, for a pi role, it opens the agent's own pi
+session in a float pane (`build-wheel attach . TASK` in any terminal), and the
+task goes on in that session once they close it after writing; otherwise a
+typed reply (`build-wheel reply . TASK "text"`) reaches the task's next
+attempts. Phrase the request so the user's answer is usable by the worker.
 
 ## After approval
 
@@ -241,8 +245,8 @@ build-wheel tui .
 ```
 
 The other lifecycle commands are `start` (also continues a stopped, failed,
-blocked, or crashed run), `status`, `stop`, and `approve` or `reject` for a
-rerun a gate proposed. Activity logs contain progress and decisions, not raw
+blocked, or crashed run), `status`, `stop`, `approve` or `reject` for a
+rerun a gate proposed, and `attach` or `reply` to answer a blocked task. Activity logs contain progress and decisions, not raw
 conversations.
 
 ## Completion

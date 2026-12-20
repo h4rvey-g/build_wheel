@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -20,7 +22,7 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static, Tree
 
 from .activity import RunStore
-from .cli import LaunchError, decide, launch
+from .cli import LaunchError, decide, launch, reply
 from .models import Plan, PlanError, Task, ancestors, effective_role, manual_dir, run_order
 from .plan import check_plan, load_plan, plan_path, set_role_runtime
 from .runner import THINKING
@@ -49,9 +51,13 @@ EVENTS = {
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
     "decision_requested": ("→", "magenta", "coordinator assessing {task}"),
+    "decision_challenged": ("?", "magenta", "second look at {task} before asking you: {detail}"),
     "decision_retry": ("↻", "magenta", "coordinator retries {task} {detail}"),
     "decision_stopped": ("■", "red", "coordinator stopped the run at {task}: {detail}"),
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
+    "user_reply": ("↩", "cyan", "you replied on {task}: {detail}"),
+    "user_attached": ("↩", "cyan", "you opened {task}'s session: {detail}"),
+    "user_detached": ("⊘", "red", "you left {task}: {detail}"),
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
     "agent_tool": ("›", "cyan", "{role} · tool: {detail}"),
@@ -62,10 +68,12 @@ EVENTS = {
 PHASES = {
     "task_created": "Queued", "task_assigned": "Queued", "task_started": "Running",
     "task_completed": "Done", "task_blocked": "Needs you", "task_failed": "Failed",
-    "decision_requested": "Deciding", "decision_retry": "Retry queued",
+    "decision_requested": "Deciding", "decision_challenged": "Deciding", "decision_retry": "Retry queued",
     "decision_failed": "Failed", "decision_stopped": "Stopped", "task_superseded": "Superseded",
-    "rerun": "Rerun", "rerun_rejected": "Kept",
+    "rerun": "Rerun", "rerun_rejected": "Kept", "user_reply": "Answered",
+    "user_attached": "Answering", "user_detached": "Needs you",
 }
+WAITING_FOR_PERSON = ("task_blocked", "user_attached", "user_detached")
 ATTENTION_EVENTS = {"task_blocked", "task_failed", "decision_failed", "decision_stopped"}
 CONFIRM_SECONDS = 3
 INDENT = "\n" + " " * 13  # continues a detail field under its value column
@@ -173,7 +181,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
             task_status = "deciding"
         elif last in ("task_failed", "decision_failed", "decision_stopped"):
             task_status = "failed"
-        elif last == "task_blocked":
+        elif last in WAITING_FOR_PERSON:
             task_status = "blocked"
         else:
             task_status = "queued"
@@ -272,7 +280,7 @@ def render_header(view: RunView) -> Text:
             "blocked": (
                 "a approves going back, n keeps the results"
                 if view.proposal
-                else "s to continue once done"
+                else "t to reply, or s to continue once done"
                 if waiting_on_people
                 else "no remaining task has its dependencies done",
                 "red",
@@ -480,6 +488,9 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(event.get("body", ""))
     if item.error:
         text.append(f"\n{'blocked on' if item.status == 'blocked' else 'last error':<13}{item.error}", "red")
+    for event in view.events:
+        if event.get("event") == "user_reply" and event.get("task") == task_id:
+            text.append(f"\nyou replied  {event.get('detail', '')}", "cyan")
     text.append("\n\nPrompt\n", "bold")
     text.append(item.task.prompt)
     return text
@@ -561,7 +572,7 @@ def _task_activity(view: RunView, task: str, indices: list[int], item: TaskView 
         detail = "Reporting result"
     if item and item.status == "queued" and kind == "task_completed":
         label, symbol, color, detail = "Queued", "○", "dim", "Previous result superseded"
-    attention = kind in ATTENTION_EVENTS
+    attention = kind in ATTENTION_EVENTS or kind == "user_detached"
     line = Text().append(f"{label:<13}", color)
     for value, size, style in ((task, min(18, width // 6), "bold"), (actor, min(15, width // 7), "cyan")):
         column = Text(value, style)
@@ -586,11 +597,12 @@ def activity_entries(view: RunView, role: str | None = None, width: int = 120) -
     for index, event in enumerate(view.events):
         task = event.get("task")
         # The coordinator's CLI logs its decision under a synthetic task id.
-        if task and event.get("role") == "coordinator" and task not in tasks and task.startswith("decide-"):
-            task = task.removeprefix("decide-")
+        if task and event.get("role") == "coordinator" and task not in tasks and task.startswith(("decide-", "challenge-")):
+            task = task.split("-", 1)[1]
         if role and role not in (event.get("role"), event.get("recipient")):
             # The worker needs the outcome of its escalation even when the coordinator wrote the event.
-            decision = event.get("event", "").startswith("decision_") and task in tasks and tasks[task].task.role == role
+            answer = event.get("event", "").startswith(("decision_", "user_"))
+            decision = answer and task in tasks and tasks[task].task.role == role
             handoff = role == "coordinator" and event.get("event") == "task_blocked" and task in groups
             if not (decision or handoff):
                 continue
@@ -672,6 +684,39 @@ class RuntimeScreen(ModalScreen[tuple[str | None, str | None] | None]):
         self.dismiss((self.query_one(Input).value.strip() or None, None if thinking == "default" else thinking))
 
 
+class ReplyScreen(ModalScreen[str | None]):
+    """A person's answer to a blocked task. Enter sends it, and an empty one just retries; Esc cancels."""
+
+    DEFAULT_CSS = """
+    ReplyScreen { align: center middle; }
+    #reply { width: 80; height: auto; padding: 0 1; border: round $accent; border-title-style: bold; background: $surface; }
+    #reply .question { color: $error; margin: 1 0; }
+    #reply .hint { color: $text-muted; margin-top: 1; }
+    """
+    BINDINGS = (("escape", "dismiss", "Cancel"),)
+
+    def __init__(self, task: str, question: str, talk: str = ""):
+        super().__init__()
+        self.task_id, self.question, self.talk = task, question, talk
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="reply"):
+            yield Static(f"Needs: {self.question}", classes="question")
+            yield Input(placeholder="your answer, or empty once you have done what it needs")
+            yield Static(
+                "Enter sends and retries the task · Esc cancels\n"
+                "Its next attempt reads your reply but not the question above, so say it in full."
+                + (f"\nTo talk with the agent in its own session instead, run in another terminal:\n{self.talk}" if self.talk else ""),
+                classes="hint",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#reply").border_title = f"Reply to {self.task_id}"
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+
 class BuildWheelApp(App[None]):
     TITLE = "build_wheel"
     CSS = """
@@ -695,6 +740,7 @@ class BuildWheelApp(App[None]):
         ("x", "stop", "Stop"),  # the confirmation says it waits for the running tasks
         ("a", "approve", "Approve going back"),
         ("n", "reject", "Keep the results"),
+        ("t", "reply", "Reply"),
         ("r", "show_roles", "Roles"),
         ("r", "show_tasks", "Run order"),
         ("e", "edit", "Edit plan"),
@@ -719,6 +765,7 @@ class BuildWheelApp(App[None]):
         self._armed: tuple[str, float] | None = None
         self._row_keys: list[str] = []
         self._activity: list[ActivityEntry] = []
+        self._blocked = self._blocked_ids()  # already blocked when the screen opened: shown, not announced
 
     def compose(self) -> ComposeResult:
         yield Static(id="status")
@@ -766,6 +813,23 @@ class BuildWheelApp(App[None]):
         self.query_one("#status", Static).update(render_header(self.view))
         self._render_selection()
         self.refresh_bindings()
+        blocked = self._blocked_ids()
+        for task in sorted(blocked - self._blocked):
+            self.notify(f"{task} needs you · t to reply", severity="warning", timeout=10)
+            self.bell()
+        self._blocked = blocked
+
+    def _blocked_ids(self) -> set[str]:
+        """Tasks waiting for a person's reply; a proposed rerun waits for approve or reject instead."""
+        gate = self.view.proposal["gate"] if self.view.proposal else None
+        return {item.task.id for item in self.view.tasks if item.status == "blocked" and item.task.id != gate}
+
+    def _reply_target(self) -> str | None:
+        """The blocked task selected on the left or in Activity, else the first one in run order."""
+        blocked = self._blocked_ids()
+        tree = self.focused if isinstance(self.focused, ActivityTree) else None
+        picked = tree.cursor_node.data if tree and tree.cursor_node else self.selected
+        return picked if picked in blocked else next((item.task.id for item in self.view.tasks if item.task.id in blocked), None)
 
     def _render_selection(self) -> None:
         self._render_activity(self.query_one(ActivityTree), self.activity_role)
@@ -899,6 +963,7 @@ class BuildWheelApp(App[None]):
             "stop": running and not self.view.stop_requested,
             "approve": bool(self.view.proposal),
             "reject": bool(self.view.proposal),
+            "reply": self._reply_target() is not None,
             "show_roles": not self.roles_page and self.view.plan is not None,
             "show_tasks": self.roles_page,
             "edit": not running and plan_path(self.root).exists(),
@@ -958,6 +1023,49 @@ class BuildWheelApp(App[None]):
     def action_reject(self) -> None:
         if self._confirmed("reject", "Press n again to keep the results and go on"):
             self._decide("reject")
+
+    def action_reply(self) -> None:
+        """Open the agent's own pi session in a Rex float pane; elsewhere, or for other CLIs, ask for a typed reply."""
+        task = self._reply_target()
+        if task is None:
+            return
+        item = next(item for item in self.view.tasks if item.task.id == task)
+        runtime = self.view.plan.role_runtime.get(item.task.role, {})
+        talk = (runtime.get("cli") or self.view.plan.default_cli) == "pi"
+        if talk and os.environ.get("REX_BLOCK") and shutil.which("rex") and self._open_session_pane(task):
+            return
+        hint = f"build-wheel attach {shlex.quote(str(self.root))} {shlex.quote(task)}" if talk else ""
+        self.push_screen(ReplyScreen(task, item.error, hint), lambda answer: self._send_reply(task, answer))
+
+    def _open_session_pane(self, task: str) -> bool:
+        """A float pane over this window running build-wheel attach; closing it is safe at any point."""
+        command = [sys.executable, "-m", "build_wheel.cli", "attach", str(self.root), task]
+        # PATH alone, for pi and node: Rex saves a pane's env with it, so nothing secret goes there
+        options = {"command": command, "cwd": str(self.root), "env": {"PATH": os.environ.get("PATH", "")}}
+        layout = {"block": {"flavor": "com.superlogical.terminal.shell", "label": f"answer {task}", "options": options}}
+        payload = {"bounds": [0.08, 0.08, 0.84, 0.84], "focus": True, "layout": layout}
+        try:
+            result = subprocess.run(
+                ["rex", "api", "call", "-s", os.environ["REX_BLOCK"], "session.new_layer", "-"],
+                input=json.dumps(payload), capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.notify(f"Rex pane failed: {exc}", severity="error")
+            return False
+        if result.returncode:
+            self.notify(f"Rex pane failed: {(result.stderr or result.stdout).strip()}", severity="error")
+            return False
+        self.notify(f"{task}: talk with its agent in the pane; close it when done")
+        return True
+
+    def _send_reply(self, task: str, answer: str | None) -> None:
+        if answer is None:
+            return
+        try:
+            self.notify(reply(self.root, task, answer))
+        except (PlanError, LaunchError, OSError) as exc:
+            self.notify(str(exc), severity="error")
+        self.refresh_view()
 
     def _switch_page(self, roles: bool) -> None:
         self.roles_page, self.follow = roles, False

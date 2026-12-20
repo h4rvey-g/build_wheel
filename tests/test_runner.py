@@ -22,6 +22,7 @@ from build_wheel.runner import (
     seatbelt_profile,
     srt_settings,
     system_prompt,
+    user_turns,
 )
 
 
@@ -100,6 +101,19 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--model", command)
         self.assertNotIn("--thinking", command)
         self.assertEqual(SubprocessRunner("aider", "run")._command(AgentRequest("work", task, "do", "s", model="m", cli="aider"), Path("/s")), ["aider", "do"])
+        # a person talking with the agent: pi's own screen on the same session, with the same model, and no prompt
+        interactive = SubprocessRunner("pi", "run")._command(AgentRequest("work", task, "do", "s", model="m", cli="pi", thinking="high"), Path("/s"), True)
+        self.assertEqual(interactive, ["pi", "--session-id", "s", "--session-dir", "/s", "--model", "m", "--thinking", "high"])
+
+    def test_user_turns_count_only_user_messages_of_that_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            user = {"type": "message", "message": {"role": "user"}}
+            lines = [{"type": "session"}, user, {"type": "message", "message": {"role": "assistant"}}, user]
+            (root / "t_run-lab.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines) + '{"half')
+            (root / "t_run-lab-decide.jsonl").write_text(json.dumps(user) + "\n")
+            self.assertEqual(user_turns(root, "run-lab"), 2)
+            self.assertEqual(user_turns(root / "missing", "run-lab"), 0)
 
     def test_each_cli_gets_the_system_text_in_its_own_system_prompt(self):
         system = 'rules with "quotes"\nand a second line ✓'

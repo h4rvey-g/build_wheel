@@ -13,12 +13,13 @@ from build_wheel.activity import RunStore
 from build_wheel.cli import main
 
 
-def make_checked_project(root: Path) -> None:
+def make_checked_project(root: Path, tasks=()) -> None:
     if not (root / ".build_wheel" / "plan.json").exists():
         main(["init", str(root)])
     plan = json.loads((root / ".build_wheel" / "plan.json").read_text())
     plan["project"] = {"brief": "demo", "acceptance": ["works"]}
     plan["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
+    plan["tasks"] = list(tasks)
     (root / ".build_wheel" / "plan.json").write_text(json.dumps(plan))
 
 
@@ -66,6 +67,65 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(main(["reject", str(root)]), 0)
                 popen.assert_called_once()
             self.assertEqual(RunStore(root).take_decision(), "reject")
+
+    def test_reply_answers_an_unfinished_task_and_continues_a_paused_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}])
+            (root / ".build_wheel" / "state.json").write_text(json.dumps({"status": "blocked", "run_id": "r1", "completed": []}))
+            self.assertEqual(main(["reply", str(root), "nope", "hi"]), 2)
+            self.assertFalse(RunStore(root).replies_waiting())
+            with mock.patch("build_wheel.cli.subprocess.Popen") as popen, mock.patch.object(RunStore, "runner_alive", return_value=False):
+                popen.return_value.pid = 4242
+                self.assertEqual(main(["reply", str(root), "fetch", " use the 2018 wave "]), 0)
+                popen.assert_called_once()
+            self.assertEqual(RunStore(root).take_replies(), [("fetch", "use the 2018 wave")])
+
+    def test_attach_opens_the_tasks_session_and_only_a_reply_there_continues_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()  # the CLI resolves the project path: /var is /private/var on macOS
+            sessions = root / "sessions"
+            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}])
+            (root / ".build_wheel" / "state.json").write_text(json.dumps({"status": "blocked", "run_id": "r1", "completed": []}))
+            sessions.mkdir()
+            seen = []
+
+            def person(writes: bool):
+                """Stands in for interactive pi: checks the attach is held, then writes to the agent or leaves."""
+                message = json.dumps({"type": "message", "message": {"role": "user", "content": "logged in"}})
+                script = f"open({str(sessions / 't_r1-qa.jsonl')!r}, 'a').write({message!r} + '\\n')" if writes else "pass"
+
+                def sandboxed(runner, request, role, project_root, runtime_dir, interactive=False):
+                    seen.append((request.session_id, interactive, [live for _, _, live in RunStore(root).attaches()]))
+                    return [sys.executable, "-c", script], dict(os.environ)
+
+                return sandboxed
+
+            with (
+                mock.patch("build_wheel.cli.SubprocessRunner.session_dir", return_value=sessions),
+                mock.patch("build_wheel.cli.launch", return_value=("r1", None)) as launch,
+                mock.patch.object(RunStore, "runner_alive", return_value=False),
+            ):
+                with mock.patch("build_wheel.cli.SubprocessRunner.sandboxed", person(False)):
+                    self.assertEqual(main(["attach", str(root), "fetch"]), 0)
+                launch.assert_not_called()  # left without a word: it still waits
+                self.assertEqual(RunStore(root).attaches(), [])
+                with mock.patch("build_wheel.cli.SubprocessRunner.sandboxed", person(True)):
+                    self.assertEqual(main(["attach", str(root), "fetch"]), 0)
+                launch.assert_called_once_with(root)
+            [(task, record, live)] = RunStore(root).attaches()
+            self.assertEqual((task, record["role"], record["turns"], live), ("fetch", "qa", 0, False))  # left for the runner
+            events = [json.loads(line)["event"] for line in (root / ".build_wheel" / "activity.jsonl").read_text().splitlines()]
+            self.assertEqual(events, ["user_attached", "user_detached", "user_attached"])
+            self.assertEqual(seen[0][:2], ("r1-qa", True))
+            self.assertEqual(main(["attach", str(root), "nope"]), 2)
+            # another qa task is working in the same session: no second writer
+            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}, {"id": "tidy", "role": "qa", "prompt": "y"}])
+            with (root / ".build_wheel" / "activity.jsonl").open("a") as log:
+                log.write(json.dumps({"event": "task_started", "role": "qa", "task": "tidy"}) + "\n")
+            with mock.patch.object(RunStore, "runner_alive", return_value=True), mock.patch("build_wheel.cli.subprocess.run") as run:
+                self.assertEqual(main(["attach", str(root), "fetch"]), 2)
+                run.assert_not_called()
 
     def test_status_reports_a_run_whose_runner_died(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -8,6 +8,8 @@ from unittest import mock
 from build_wheel.activity import RunStore
 from build_wheel.models import Plan
 from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
+from textual.screen import ModalScreen
+
 from build_wheel.tui import BuildWheelApp, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
 
 
@@ -154,6 +156,23 @@ class ViewTests(unittest.TestCase):
         self.assertIn("Needs you", render_activity(view))
         self.assertIn("log in to CHARLS", render_activity(view))
         self.assertEqual(activity_entries(view)[0].steps, [2, 1, 0])
+
+    def test_a_person_answering_keeps_the_task_waiting_until_their_answer_lands(self):
+        blocked = [
+            {"time": 10, "event": "task_started", "role": "qa", "task": "build", "detail": ""},
+            {"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"},
+            {"time": 30, "event": "user_attached", "role": "user", "task": "build", "detail": "answering in its session"},
+        ]
+        answered = {"time": 40, "event": "user_reply", "role": "user", "task": "build", "detail": "answered in its session"}
+        for events, status, label in ((blocked, "blocked", "Answering"), ([*blocked, answered], "queued", "Answered")):
+            with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+                root = Path(directory)
+                make_project(root, state={"status": "running", "run_id": "r1", "completed": [], "started_at": 0}, events=events)
+                view = load_view(root)
+            self.assertEqual(view.tasks[0].status, status)
+            self.assertIn(label, render_activity(view))
+            self.assertIn("build", render_activity(view, "qa"))  # the worker's filter keeps the person's answer
+        self.assertIn("you replied  answered in its session", render_task(view, "build").plain)
 
     def test_task_detail_shows_its_interface(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -352,6 +371,39 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("thinking medium", str(app.query_one("#detail-body").render()))
                 await pilot.press("r", "up", "up")  # project row: no role
                 self.assertFalse(app.check_action("runtime", ()))
+
+    async def test_t_opens_the_blocked_agents_session_in_a_rex_pane_or_else_asks_for_a_reply(self):
+        blocked = dict(
+            state={"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0},
+            events=[{"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"}],
+        )
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, **blocked)
+            app = BuildWheelApp(root)
+            env = {key: value for key, value in os.environ.items() if key != "REX_BLOCK"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("build_wheel.tui.reply", return_value="replied") as reply:
+                async with app.run_test(size=(120, 40)) as pilot:
+                    self.assertIn("t to reply", str(app.query_one("#status").render()))
+                    await pilot.press("t")
+                    self.assertIn("build-wheel attach", str(app.screen.query_one(".hint").render()))
+                    await pilot.press("o", "k", "enter")
+                    reply.assert_called_once_with(root, "build", "ok")
+            rex = mock.Mock(returncode=0, stdout="{}", stderr="")
+            with (
+                mock.patch.dict(os.environ, {"REX_BLOCK": "block:me"}),
+                mock.patch("build_wheel.tui.shutil.which", return_value="/bin/rex"),
+                mock.patch("build_wheel.tui.subprocess.run", return_value=rex) as run,
+            ):
+                app = BuildWheelApp(root)
+                async with app.run_test(size=(120, 40)) as pilot:
+                    await pilot.press("t")
+                    self.assertNotIsInstance(app.screen, ModalScreen)
+            command, kwargs = run.call_args.args[0], run.call_args.kwargs
+            self.assertEqual(command, ["rex", "api", "call", "-s", "block:me", "session.new_layer", "-"])
+            options = json.loads(kwargs["input"])["layout"]["block"]["options"]
+            self.assertEqual(options["command"][-3:], ["attach", str(root), "build"])
+            self.assertEqual(set(options["env"]), {"PATH"})
 
     async def test_a_crashed_run_offers_continue(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):

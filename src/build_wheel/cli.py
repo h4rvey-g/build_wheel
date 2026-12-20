@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ from .activity import RunStore
 from .graph import RunEngine
 from .models import PlanError
 from .plan import check_plan, load_plan, plan_path, template_plan
-from .runner import SubprocessRunner
+from .runner import SubprocessRunner, user_turns
 from .skills import default_skill_dir, install_skills
 
 
@@ -122,6 +123,84 @@ def decide(root: Path, decision: str) -> str:
     return f"{done}; continued {run_id}"
 
 
+def reply(root: Path, task: str, text: str) -> str:
+    """Answer a blocked task. Its next attempt reads the reply; a live run starts it at once, a paused one continues."""
+    store = RunStore(root)
+    state = store.load()
+    known = {item.id for item in load_plan(plan_path(root)).tasks} | {item.get("id") for item in state.get("dynamic_tasks", [])}
+    if task not in known or task in state.get("completed", []):
+        raise LaunchError(f"no unfinished task {task!r}")
+    store.reply(task, text.strip())
+    if store.runner_alive():
+        return f"replied to {task}; it starts again shortly"
+    run_id, _ = launch(root)
+    return f"replied to {task}; continued {run_id}"
+
+
+def cmd_attach(root: Path, task: str) -> int:
+    try:
+        print(attach(root, task))
+    except (PlanError, LaunchError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_reply(root: Path, task: str, text: str) -> int:
+    try:
+        print(reply(root, task, text))
+    except (PlanError, LaunchError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0
+
+
+def attach(root: Path, task_id: str) -> str:
+    """Open the pi session a blocked task ran in, in its role's sandbox, for a person to talk with its agent.
+
+    Agents of that role wait meanwhile. Leaving after writing to the agent lets the task go on in the same session;
+    leaving without a word changes nothing.
+    """
+    plan, store = load_plan(plan_path(root)), RunStore(root)
+    state = store.load()
+    if not state.get("run_id") or task_id in state.get("completed", []):
+        raise LaunchError(f"no unfinished task {task_id!r} in a started run")
+    runner = SubprocessRunner(plan.default_cli, state["run_id"])
+    try:
+        request, role, busy = RunEngine(root, plan, runner, state["run_id"], store).session_of(task_id)
+    except KeyError:
+        raise LaunchError(f"no task {task_id!r} with a role") from None
+    if busy:  # two writers would corrupt the session
+        raise LaunchError(f"{busy} is working in that session now; answer once it finishes, or use build-wheel reply")
+    if request.cli != "pi":
+        raise LaunchError(f"{task_id} runs on {request.cli}, whose sessions build_wheel doesn't resume; use build-wheel reply")
+    try:
+        command, environment = runner.sandboxed(request, role, root, root / ".build_wheel", interactive=True)
+    except (OSError, ValueError) as exc:
+        raise LaunchError(str(exc)) from None
+    session_dir = runner.session_dir(request)
+    turns = user_turns(session_dir, request.session_id)
+    lock = store.hold_attach(task_id, {"role": request.role_name, "session_dir": str(session_dir), "session_id": request.session_id, "turns": turns})
+    if lock is None:
+        raise LaunchError(f"someone is already answering {task_id}")
+    with lock:
+        store.activity.emit("user_attached", role="user", task=task_id, detail="answering in its session")
+        for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(number, lambda *_: None)  # pi gets them too; closing the pane must still record the answer
+        subprocess.run(command, cwd=root, env=environment)
+        answered = user_turns(session_dir, request.session_id) > turns
+        if not answered:
+            store.end_attach(task_id)
+            store.activity.emit("user_detached", role="user", task=task_id, detail="closed its session without a reply")
+    # An answered attach stays on disk, unlocked, for the runner to apply.
+    if not answered:
+        return f"{task_id}: nothing written, it still waits for you"
+    if store.runner_alive():
+        return f"{task_id}: answered; it goes on shortly"
+    run_id, _ = launch(root)
+    return f"{task_id}: answered; continued {run_id}"
+
+
 def cmd_decide(decision: str):
     def command(root: Path) -> int:
         try:
@@ -176,6 +255,13 @@ def parser() -> argparse.ArgumentParser:
         command = sub.add_parser(name, aliases=aliases)
         command.add_argument("project", nargs="?", default=".")
         command.set_defaults(function=function)
+    answer = sub.add_parser("reply", help="answer a blocked task and let it go on")
+    answer.add_argument("project")
+    answer.add_argument("task")
+    answer.add_argument("text", nargs="?", default="", help="what its next attempt is told; empty just retries it")
+    talk = sub.add_parser("attach", help="talk with a blocked task's agent in its own pi session")
+    talk.add_argument("project")
+    talk.add_argument("task")
     install = sub.add_parser("install-skills")
     install.add_argument("--target-dir")
     install.add_argument("--force", action="store_true")
@@ -188,6 +274,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "install-skills":
             return args.function(args.target_dir, args.force)
+        if args.command == "reply":
+            return cmd_reply(project_path(args.project), args.task, args.text)
+        if args.command == "attach":
+            return cmd_attach(project_path(args.project), args.task)
         return args.function(project_path(args.project))
     except KeyboardInterrupt:
         return 130

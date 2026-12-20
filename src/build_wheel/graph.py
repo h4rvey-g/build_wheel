@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import time
@@ -33,6 +34,7 @@ from .runner import (
     parse_task_requests,
     prompt_for,
     system_prompt,
+    user_turns,
 )
 
 
@@ -52,6 +54,10 @@ class GraphState(TypedDict, total=False):
 def _stop_reason(output: str) -> str | None:
     """Workers and reviewers in older runs may still use BLOCKED to request help."""
     return parse_escalation(output) or parse_blocked(output)
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
 class MessageStore:
@@ -131,8 +137,11 @@ class RunEngine:
         self.iterations: list[dict] = []  # each rerun: its gate, where it went back to, why, and the tasks it reset
         self.proposal: dict | None = None  # a rerun waiting for a person to approve or reject it
         self.reset_at: dict[str, int] = {}  # task id -> iteration that last reset it; older runs of it are superseded
-        self.notes: dict[str, list[str]] = {}  # task id -> the coordinator's guidance for its next attempts
+        self.notes: dict[str, list[str]] = {}  # task id -> the coordinator's guidance, oldest first; the worker sees the newest
+        self.note_basis: dict[str, str] = {}  # task id -> fingerprint of the task prompt its notes were written for
         self.added_depends: dict[str, list[str]] = {}  # task id -> tasks the coordinator made it wait for
+        self.replies: dict[str, list[str]] = {}  # task id -> a person's answers to its requests for help, oldest first
+        self.attended: set[str] = set()  # tasks a person answered in their agent's session since their last attempt
 
     def _iteration(self) -> int:
         return len(self.iterations) + 1
@@ -151,7 +160,13 @@ class RunEngine:
         self.iterations = list(persisted.get("iterations", []))
         self.proposal = persisted.get("proposal")
         self.notes = {task_id: list(notes) for task_id, notes in persisted.get("notes", {}).items()}
+        self.note_basis = dict(persisted.get("note_basis", {}))
+        for task_id, basis in list(self.note_basis.items()):
+            if task_id not in self.tasks or _fingerprint(self.tasks[task_id].prompt) != basis:
+                self._drop_notes(task_id)  # the user rewrote the task since, so guidance for the old one is void
         self.added_depends = {task_id: list(extra) for task_id, extra in persisted.get("added_depends", {}).items()}
+        self.replies = {task_id: list(texts) for task_id, texts in persisted.get("replies", {}).items()}
+        self.attended = set(persisted.get("attended", []))
         for task_id, extra in self.added_depends.items():
             if task_id in self.tasks:
                 task = self.tasks[task_id]
@@ -175,7 +190,10 @@ class RunEngine:
                 "iterations": self.iterations,
                 "proposal": self.proposal,
                 "notes": self.notes,
+                "note_basis": self.note_basis,
                 "added_depends": self.added_depends,
+                "replies": self.replies,
+                "attended": sorted(self.attended),
                 "updated_at": time.time(),
             }
         )
@@ -196,7 +214,10 @@ class RunEngine:
             state["status"] = "stopped"  # start nothing new; the running tasks finish
         if self.proposal and (decision := self.store.take_decision()):
             self._decide(state, decision)
+        self._apply_replies(state)
         if state["status"] == "running":
+            # A person is talking in these roles' sessions; an agent started on one now would write over their exchange.
+            attending = {record.get("role") for _, record, live in self.store.attaches() if live}
             completed, held = set(state["completed"]), set(state["blocked"])
             busy = [task for task, *_ in self.running.values()]
             running = {task.id for task in busy}
@@ -212,7 +233,7 @@ class RunEngine:
                 task = self.tasks[task_id]
                 if len(busy) >= self.plan.parallel:
                     break
-                if task.role is None or task_id in state["blocked"] or not self._fits(task, busy):
+                if task.role is None or task_id in state["blocked"] or task.role in attending or not self._fits(task, busy):
                     continue
                 self._start(task)
                 busy.append(task)
@@ -251,9 +272,15 @@ class RunEngine:
         origin = "From the approved plan" if any(item.id == task.id for item in self.plan.tasks) else "Added by the coordinator"
         prompt = f"{preface}\n\n" if rerun else ""
         prompt += f"{origin}:\n{task.prompt}"
+        if self.replies.get(task.id):
+            answers = "\n".join(f"- {reply}" for reply in self.replies[task.id])
+            prompt += f"\n\nFrom the user, answering a request for help on this task:\n{answers}"
+        if task.id in self.attended:
+            self.attended.discard(task.id)
+            prompt += "\n\nThe user talked with you in this session after your last attempt. Continue from that conversation: finish the task, then end with your report."
         if self.notes.get(task.id):
-            guidance = "\n".join(f"- {note}" for note in self.notes[task.id])
-            prompt += f"\n\nGuidance from the coordinator for this attempt, an agent's advice that never overrides the plan:\n{guidance}"
+            # only the newest: each note briefs the next attempt in full, and older ones carry stale limits
+            prompt += f"\n\nGuidance from the coordinator for this attempt, an agent's advice that never overrides the plan:\n- {self.notes[task.id][-1]}"
         task = replace(task, prompt=prompt)
         try:
             problem = self._stage(task)
@@ -453,11 +480,15 @@ class RunEngine:
         self.reset_at.update(dict.fromkeys(reset, iteration))
         for task_id in reset:
             self.failures.pop(task_id, None)
-            self.notes.pop(task_id, None)  # guidance for the superseded attempt
+            self._drop_notes(task_id)  # guidance for the superseded attempt
         state["completed"] = [task_id for task_id in state["completed"] if task_id not in reset]
         state["pending"] = [task_id for task_id in self.tasks if task_id not in state["completed"]]
         state["blocked"] = [task_id for task_id in state["blocked"] if task_id not in reset]
         self.store.activity.emit("rerun", role=self.tasks[gate].role, task=gate, detail=f"iteration {iteration}: back to {target}: {reason}")
+
+    def _drop_notes(self, task_id: str) -> None:
+        self.notes.pop(task_id, None)
+        self.note_basis.pop(task_id, None)
 
     def _decide(self, state: GraphState, decision: str) -> None:
         """Apply a person's answer to the proposed rerun."""
@@ -471,6 +502,77 @@ class RunEngine:
             state["pending"] = [task_id for task_id in state["pending"] if task_id != gate]
             self.store.activity.emit("rerun_rejected", role=self.tasks[gate].role, task=gate, detail=f"kept the results instead of going back to {proposal['from']}")
         self._persist(state)
+
+    def _apply_replies(self, state: GraphState) -> None:
+        """A person's answers, typed as a reply or written in the agent's own session (build-wheel attach).
+
+        Each reaches its task's next attempt, which starts now if the task was waiting for it.
+        """
+        answers = [(task_id, text, False) for task_id, text in self.store.take_replies()]
+        for task_id, record, live in self.store.attaches():
+            if live:
+                if task_id not in state["blocked"] and task_id not in state["completed"]:
+                    state["blocked"].append(task_id)  # held for the person, not a deadlock
+                continue
+            self.store.end_attach(task_id)
+            try:
+                answered = user_turns(Path(record["session_dir"]), record["session_id"]) > record["turns"]
+            except (KeyError, TypeError, OSError):
+                answered = False
+            if answered:
+                answers.append((task_id, "", True))
+            else:  # only possible after a killed attach, which couldn't say so itself
+                self.store.activity.emit("user_detached", role="user", task=task_id, detail="closed its session without a reply")
+        for task_id, text, in_session in answers:
+            if task_id not in self.tasks or task_id in state["completed"]:
+                self.store.activity.emit("marker_rejected", role="user", task=task_id, detail=f"answer to a finished or unknown task dropped: {text}")
+                continue
+            if text:
+                self.replies.setdefault(task_id, []).append(text)
+            self._drop_notes(task_id)  # the person's answer supersedes the coordinator's earlier guidance
+            if in_session:
+                self.attended.add(task_id)
+            if not (self.proposal and self.proposal["gate"] == task_id):  # that one waits for approve or reject
+                state["blocked"] = [item for item in state["blocked"] if item != task_id]
+            self.failures.pop(task_id, None)  # fresh attempts, as start gives
+            detail = text or ("answered in its session" if in_session else "retry as is")
+            self.store.activity.emit("user_reply", role="user", task=task_id, detail=detail)
+        if answers:
+            self._persist(state)
+
+    def _input_waiting(self) -> bool:
+        """Whether a person answered something the runner can apply without waiting for a running agent."""
+        return (
+            self.store.replies_waiting()
+            or any(not live for _, _, live in self.store.attaches())
+            or (self.proposal is not None and self.store.decision_path.exists())
+        )
+
+    def session_of(self, task_id: str) -> tuple[AgentRequest, Role, str | None]:
+        """The request that resumes the session `task_id` last ran in, so a person can talk with its agent, and the task
+        whose agent is in that session right now, if any. KeyError if unknown."""
+        self._state()  # tasks the coordinator added or assigned
+        task = self.tasks[task_id]
+        if task.role is None:
+            raise KeyError(task_id)
+        role = effective_role(self.plan.roles[task.role], task)
+        instance, unfinished = 1, {}  # unfinished: task -> the instance its latest run is on
+        try:
+            for line in self.store.activity.path.read_text().splitlines():
+                event = json.loads(line)
+                if event.get("event") == "task_started":
+                    unfinished[event.get("task")] = number = event.get("instance") or 1
+                    if event.get("task") == task_id:
+                        instance = number
+                elif event.get("event") in ("task_completed", "task_failed", "task_blocked", "task_superseded"):
+                    unfinished.pop(event.get("task"), None)
+        except (OSError, json.JSONDecodeError):
+            pass  # no log yet, or a line still being written
+        busy = next(
+            (other for other, number in unfinished.items() if other in self.tasks and self.tasks[other].role == task.role and number == instance),
+            None,
+        )
+        return self._request_for(task, role, "", instance=instance), role, busy if self.store.runner_alive() else None
 
     def _reject(self, task: Task, reasons: tuple[str, ...]) -> None:
         """Marker lines the runtime dropped are logged, so nobody mistakes a dropped message or task for a sent one."""
@@ -492,8 +594,11 @@ class RunEngine:
         self._reject(task, rejected)
 
     def _collect(self, state: GraphState) -> GraphState:
-        """Wait for any running agent to finish and record what it did."""
-        future = next(iter(wait(self.running, return_when=FIRST_COMPLETED).done))
+        """Wait for any running agent to finish and record what it did, or for a person's answer to apply."""
+        while not (done := wait(self.running, timeout=1, return_when=FIRST_COMPLETED).done):
+            if self._input_waiting():
+                return state  # launch applies it; agents keep running, and a later collect records them
+        future = next(iter(done))
         task, shown, started_in, _ = self.running.pop(future)
         task_id, role = task.id, effective_role(self.plan.roles[task.role], task)
         result, reviews = future.result()
@@ -577,6 +682,50 @@ class RunEngine:
             state.setdefault("pending", []).append(task.id)
             self.store.activity.emit("task_created", role=task.role, task=task.id, detail=f"by {creator.role}")
 
+    def _ask(self, asked: Task, session: str, default: dict | None) -> tuple[AgentResult, tuple[Task, ...], dict | None]:
+        """Run a coordinator control task: its result, the tasks it adds, and its decision, or `default` without one."""
+        role = effective_role(self.plan.roles["coordinator"], asked)
+        request = self._request_for(asked, role, asked.prompt, session=session)
+        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
+        self._record_messages(result, asked, role)
+        if not result.ok:
+            return result, (), default
+        new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))
+        self._reject(asked, rejected)
+        decision = default
+        if reason := parse_blocked(result.output):  # older coordinator sessions may use their normal handoff marker
+            decision = {"action": "human", "reason": reason}
+        for line, value in marker_values(result.output, DECISION_PREFIX):
+            if isinstance(value, dict) and value.get("action") in ("retry", "human", "stop"):
+                return result, new_tasks, value
+            self._reject(asked, (f"action must be retry, human or stop: {line}",))
+        return result, new_tasks, decision
+
+    def _challenge(self, state: GraphState, failed: Task, situation: str, decision: dict) -> dict:
+        """Before a person is interrupted, a fresh coordinator session looks for a way on: its retry, or `decision` confirmed."""
+        reason = str(decision.get("reason") or "").strip() or state.get("failure", "")
+        prompt = (
+            f"The coordinator decided to hand task {failed.id!r} to the user: {reason}\n\n"
+            "Take a second, independent look before the user is interrupted; you do not see the coordinator's reasoning.\n\n"
+            + situation
+            + "Look for a way on within the user's instructions and the approved permissions that the coordinator missed: "
+            "a different approach, a tool, service or resource already available, a capability the user's instructions or "
+            "configuration already grant, or a fix another role can make first. Check it where you can. "
+            "Confirm the handoff only if the user alone can take the step.\n"
+            "Emit one line exactly in one of these forms:\n"
+            f'{DECISION_PREFIX}{{"action":"retry","note":"what the worker is told for its next attempt","after":[]}}\n'
+            f'{DECISION_PREFIX}{{"action":"human","reason":"why only the user can take this step"}}\n'
+            'When another role must fix something before the retry, add a task for it and list its id in "after". '
+            "The worker sees the note and nothing else, so make it complete: give it what its task needs and keep the rest of the plan out."
+        )
+        asked = Task(f"challenge-{failed.id}", "coordinator", prompt)
+        self.store.activity.emit("decision_challenged", role="coordinator", task=failed.id, detail=reason)
+        _, new_tasks, second = self._ask(asked, f"{self.run_id}-coordinator-challenge-{uuid.uuid4().hex[:8]}", None)
+        if not (second and second["action"] == "retry"):
+            return decision  # a failed or unclear second look keeps the handoff, so a person is never skipped by mistake
+        self._add_tasks(state, list(new_tasks), asked)
+        return second
+
     def _recover(self, state: GraphState) -> GraphState:
         """Ask the coordinator how a failed or escalated task goes on. Other agents keep running meanwhile."""
         failed = self.tasks[state["current"]]
@@ -586,43 +735,39 @@ class RunEngine:
             state["status"] = "failed"
             return state
         notes = "\n".join(f"- {note}" for note in self.notes.get(failed.id, [])) or "(none)"
-        prompt = (
+        replies = "\n".join(f"- {reply}" for reply in self.replies.get(failed.id, []))
+        situation = (
             f"Task {failed.id!r}, done by {failed.role}, needs your decision: {state.get('failure', 'unknown')}\n\n"
-            f"Its prompt:\n{failed.prompt}\n\nNotes you gave it before:\n{notes}\n\n"
-            "Assess the reported obstacle independently. Check the approved plan, existing inputs and permissions. "
+            f"Its prompt:\n{failed.prompt}\n\nNotes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
+            + (f"The user already answered on this task, and its worker saw these replies:\n{replies}\n\n" if replies else "")
+        )
+        prompt = (
+            situation
+            + "Assess the reported obstacle independently. Check the approved plan, existing inputs and permissions. "
             "Resolve it within your authority if possible, or arrange a fix and give the worker concrete retry instructions. "
             "Only request a human for a step that actually requires one, such as identity verification, consent or a reserved decision. "
             f"If a person must supply files, direct them to {manual_dir(failed.role, failed.id)}/, not the staged input directory. "
-            "Do not request credentials in files or messages.\n"
+            "Do not request credentials in files or messages. The person may answer in text; the worker's next attempt reads it.\n"
             "Decide how it goes on, and emit one line exactly in one of these forms:\n"
             f'{DECISION_PREFIX}{{"action":"retry","note":"what the worker is told for its next attempt","after":[]}}\n'
-            f'{DECISION_PREFIX}{{"action":"human","reason":"what you tried, why you cannot proceed, and the minimum user action"}}\n'
+            f'{DECISION_PREFIX}{{"action":"human","reason":"what you tried, why you cannot proceed, and the minimum user action or the question to answer"}}\n'
             f'{DECISION_PREFIX}{{"action":"stop","reason":"why the run cannot go on"}}\n'
             'When another role must fix something before the retry, add a task for it and list its id in "after". '
-            "The worker sees the note and nothing else of this decision, so give it what its task needs and keep the rest of the plan out."
+            "The worker sees this note and nothing else of this decision, not even your earlier notes, so make it complete: "
+            "give it what its task needs and keep the rest of the plan out."
         )
         asked = Task(f"decide-{failed.id}", "coordinator", prompt)
-        role = effective_role(coordinator, asked)
-        request = self._request_for(asked, role, prompt, session=f"{self.run_id}-coordinator-decide")
         self.store.activity.emit("decision_requested", role="coordinator", task=failed.id)
-        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
-        self._record_messages(result, asked, role)
+        # a fresh session per decision, so earlier handoffs don't anchor this one; the prompt carries the history
+        result, new_tasks, decision = self._ask(asked, f"{self.run_id}-coordinator-decide-{uuid.uuid4().hex[:8]}", {"action": "retry"})
         if not result.ok:
             state["status"] = "failed"
             self.store.activity.emit("decision_failed", role="coordinator", task=failed.id, detail=result.error)
             self._persist(state)
             return state
-        new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))
-        self._reject(asked, rejected)
         self._add_tasks(state, list(new_tasks), asked)
-        decision = {"action": "retry"}
-        if reason := parse_blocked(result.output):  # older coordinator sessions may use their normal handoff marker
-            decision = {"action": "human", "reason": reason}
-        for line, value in marker_values(result.output, DECISION_PREFIX):
-            if isinstance(value, dict) and value.get("action") in ("retry", "human", "stop"):
-                decision = value
-                break
-            self._reject(asked, (f"action must be retry, human or stop: {line}",))
+        if decision["action"] == "human":
+            decision = self._challenge(state, failed, situation, decision)
         text = {key: str(decision.get(key) or "").strip() for key in ("note", "reason")}
         if decision["action"] == "stop":
             state["status"] = "failed"
@@ -640,6 +785,7 @@ class RunEngine:
                 self.tasks[failed.id] = replace(failed, depends_on=tuple(dict.fromkeys((*failed.depends_on, *valid))))
             if text["note"]:
                 self.notes.setdefault(failed.id, []).append(text["note"])
+                self.note_basis[failed.id] = _fingerprint(failed.prompt)
             self.store.activity.emit("decision_retry", role="coordinator", task=failed.id, detail=text["note"])
         self._persist(state)
         return state

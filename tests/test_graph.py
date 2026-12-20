@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from build_wheel.activity import RunStore
-from build_wheel.graph import RunEngine
+from build_wheel.graph import RunEngine, _fingerprint
 from build_wheel.models import Plan, out_dir, run_order
 from build_wheel.plan import plan_path, save_plan, set_role_runtime, template_plan
 from build_wheel.runner import (
@@ -198,8 +198,9 @@ class GraphTests(unittest.TestCase):
             root = Path(directory)
             result = RunEngine(root, plan, runner, "run1").run()
             self.assertEqual(result["status"], "blocked")
-            self.assertEqual([item.task.id for item in runner.requests], ["download", "decide-download"])
-            worker, decision = runner.requests
+            # an empty second look confirms the handoff
+            self.assertEqual([item.task.id for item in runner.requests], ["download", "decide-download", "challenge-download"])
+            worker, decision, _ = runner.requests
             self.assertNotIn("BUILD_WHEEL_BLOCKED", worker.system + worker.prompt)
             self.assertIn("BUILD_WHEEL_ESCALATE", worker.system)
             self.assertEqual(decision.role_name, "coordinator")
@@ -681,6 +682,153 @@ class CompartmentTests(unittest.TestCase):
         self.assertIn(AUTHORITY, retry.system)
         self.assertNotIn("mmHg", retry.system)
         self.assertEqual((state["added_depends"], state["notes"]), ({"model": ["relabel"]}, {"model": ["values are mmHg"]}))
+
+    def test_a_second_look_can_turn_a_handoff_into_a_retry(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "x"}])
+        runner = ScriptedRunner(
+            {
+                "fetch": ['BUILD_WHEEL_ESCALATE {"reason":"captcha"}', "done"],
+                "decide-fetch": ['BUILD_WHEEL_DECISION {"action":"human","reason":"solve the captcha"}'],
+                "challenge-fetch": ['BUILD_WHEEL_DECISION {"action":"retry","note":"use the configured solver"}'],
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            events = [event["event"] for event in read_events(root)]
+        self.assertEqual([item.task.id for item in runner.requests], ["fetch", "decide-fetch", "challenge-fetch", "fetch"])
+        decide, challenge = runner.requests[1:3]
+        self.assertIn("solve the captcha", challenge.prompt)
+        self.assertIn("captcha", challenge.prompt)  # the worker's own report too
+        self.assertNotEqual(decide.session_id, challenge.session_id)
+        self.assertIn("use the configured solver", runner.requests[-1].prompt)
+        self.assertIn("decision_challenged", events)
+        self.assertNotIn("task_blocked", events)
+
+    def test_each_decision_has_its_own_session_and_the_worker_sees_only_the_newest_note(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "x"}])
+        retry = 'BUILD_WHEEL_DECISION {"action":"retry","note":"%s"}'
+        runner = ScriptedRunner(
+            {
+                "fetch": ['BUILD_WHEEL_ESCALATE {"reason":"a"}', 'BUILD_WHEEL_ESCALATE {"reason":"b"}', "done"],
+                "decide-fetch": [retry % "only the saved login", retry % "search the vault by name"],
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+        decisions = [item for item in runner.requests if item.task.id == "decide-fetch"]
+        self.assertNotEqual(decisions[0].session_id, decisions[1].session_id)
+        self.assertIn("only the saved login", decisions[1].prompt)  # the coordinator still sees its history
+        last = [item for item in runner.requests if item.task.id == "fetch"][-1]
+        self.assertIn("search the vault by name", last.prompt)
+        self.assertNotIn("only the saved login", last.prompt)
+
+    def test_notes_end_when_the_user_answers_or_rewrites_the_task(self):
+        fetch = {"id": "fetch", "role": "lab", "prompt": "x"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root)
+            engine = RunEngine(root, compartment_plan([fetch]), FakeRunner(), "run1")
+            state = engine._state()
+            engine.notes, engine.note_basis = {"fetch": ["old"]}, {"fetch": _fingerprint("x")}
+            engine._persist(state)
+            unchanged = RunEngine(root, compartment_plan([fetch]), FakeRunner(), "run1")
+            unchanged._state()
+            self.assertEqual(unchanged.notes, {"fetch": ["old"]})
+            rewritten = RunEngine(root, compartment_plan([{**fetch, "prompt": "x, with the vault item named"}]), FakeRunner(), "run1")
+            rewritten._state()
+            self.assertEqual(rewritten.notes, {})
+            state["blocked"] = ["fetch"]
+            store.reply("fetch", "the item is called charls")
+            engine._apply_replies(state)
+            self.assertEqual((engine.notes, engine.note_basis), ({}, {}))
+
+
+HUMAN = 'BUILD_WHEEL_DECISION {"action":"human","reason":"%s"}'
+
+
+def session_file(directory: Path, session_id: str, user_messages: int) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "session", "id": session_id}] + [{"type": "message", "message": {"role": "user", "content": "hi"}}] * user_messages
+    (directory / f"2026-01-01_{session_id}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+class PersonTests(unittest.TestCase):
+    def test_a_reply_restarts_a_blocked_task_at_once_while_others_run_and_reaches_the_coordinator(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "x"}, {"id": "write", "role": "stats", "prompt": "y"}])
+        runner = ScriptedRunner(
+            {
+                "fetch": ['BUILD_WHEEL_ESCALATE {"reason":"which wave?"}', 'BUILD_WHEEL_ESCALATE {"reason":"still unsure"}', "done"],
+                "decide-fetch": [HUMAN % "pick a wave", 'BUILD_WHEEL_DECISION {"action":"retry","note":"go"}'],
+            },
+            delays={"write": 2.5},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root)
+
+            def answer():
+                while "task_blocked" not in (store.activity.path.read_text() if store.activity.path.exists() else ""):
+                    time.sleep(0.05)
+                store.reply("nope", "to nobody")
+                store.reply("fetch", "use the 2018 wave")
+
+            threading.Thread(target=answer, daemon=True).start()
+            result = RunEngine(root, plan, runner, "run1").run()
+            events, state = read_events(root), store.load()
+            self.assertFalse(store.replies_waiting())
+        self.assertEqual(result["status"], "completed")
+        fetches = [item for item in runner.requests if item.task.id == "fetch"]
+        self.assertEqual(len(fetches), 3)
+        self.assertNotIn("From the user", fetches[0].prompt)
+        self.assertIn("From the user, answering a request for help on this task:\n- use the 2018 wave", fetches[1].prompt)
+        self.assertIn("use the 2018 wave", [item for item in runner.requests if item.task.id == "decide-fetch"][1].prompt)
+        order = [(event["event"], event["task"]) for event in events]
+        # the answer applied while write still ran, not after it
+        self.assertLess(order.index(("user_reply", "fetch")), order.index(("task_completed", "write")))
+        self.assertIn(("marker_rejected", "nope"), order)
+        self.assertEqual(state["replies"], {"fetch": ["use the 2018 wave"]})
+
+    def test_a_person_in_the_agents_session_holds_its_role_and_a_reply_there_lets_the_task_go_on(self):
+        fetch = {"id": "fetch", "role": "lab", "prompt": "x"}
+        runner = ScriptedRunner({"fetch": ['BUILD_WHEEL_ESCALATE {"reason":"log in"}'], "decide-fetch": [HUMAN % "log in for it"]})
+        with tempfile.TemporaryDirectory() as directory:
+            root, sessions = Path(directory), Path(directory) / "sessions"
+            store = RunStore(root)
+            self.assertEqual(RunEngine(root, compartment_plan([fetch]), runner, "run1").run()["status"], "blocked")
+            plan = compartment_plan([fetch, {"id": "tidy", "role": "lab", "prompt": "z"}])  # another lab task, ready now
+            session_file(sessions, "run1-lab", 1)
+            record = {"role": "lab", "session_dir": str(sessions), "session_id": "run1-lab", "turns": 1}
+            with store.hold_attach("fetch", record):
+                self.assertIsNone(store.hold_attach("fetch", record))  # one person per session
+                # continuing meanwhile starts nothing of lab: its session is in use
+                self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "blocked")
+                self.assertEqual([item.task.id for item in runner.requests], ["fetch", "decide-fetch", "challenge-fetch"])
+                self.assertNotIn("deadlock", [event["event"] for event in read_events(root)])
+                session_file(sessions, "run1-lab", 2)  # the person wrote to the agent
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            events = read_events(root)
+            self.assertEqual(store.attaches(), [])
+        retry = next(item for item in runner.requests[2:] if item.task.id == "fetch")
+        self.assertIn("The user talked with you in this session", retry.prompt)
+        self.assertIn(("user_reply", "answered in its session"), [(event["event"], event["detail"]) for event in events])
+        self.assertIn("directly in your session", retry.system)
+
+    def test_a_killed_attach_without_a_reply_is_not_an_answer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, sessions = Path(directory), Path(directory) / "sessions"
+            store = RunStore(root)
+            session_file(sessions, "run1-lab", 1)
+            store.hold_attach("fetch", {"role": "lab", "session_dir": str(sessions), "session_id": "run1-lab", "turns": 1}).close()
+            engine = RunEngine(root, compartment_plan([{"id": "fetch", "role": "lab", "prompt": "x"}]), FakeRunner(), "run1")
+            state = engine._state()
+            state["blocked"] = ["fetch"]
+            self.assertTrue(engine._input_waiting())
+            engine._apply_replies(state)
+            self.assertEqual(state["blocked"], ["fetch"])
+            self.assertEqual(store.attaches(), [])
+            self.assertEqual(read_events(root)[-1]["event"], "user_detached")
 
 
 if __name__ == "__main__":
