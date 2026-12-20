@@ -10,7 +10,13 @@ from build_wheel.activity import RunStore
 from build_wheel.graph import RunEngine
 from build_wheel.models import Plan, out_dir, run_order
 from build_wheel.plan import plan_path, save_plan, set_role_runtime, template_plan
-from build_wheel.runner import CELL_RULES, CORE_RULES, AgentResult, FakeRunner
+from build_wheel.runner import (
+    AUTHORITY,
+    CELL_RULES,
+    CORE_RULES,
+    AgentResult,
+    FakeRunner,
+)
 
 
 def read_events(root: Path) -> list[dict]:
@@ -138,7 +144,7 @@ class GraphTests(unittest.TestCase):
             RunEngine(root, Plan.from_dict(data), runner, "run1").run()
             self.assertEqual(runner.requests[1].task.id, "decide-a")
             self.assertIn("Task 'a', done by qa, needs your decision: boom", runner.requests[1].task.prompt)
-            self.assertTrue(all(request.prompt.startswith(CORE_RULES) for request in runner.requests))  # the template roles are all core
+            self.assertTrue(all(request.system.startswith(CORE_RULES) for request in runner.requests))  # the template roles are all core
             self.assertIn(("decision_retry", "a"), [(event["event"], event["task"]) for event in read_events(root)])
 
     def test_a_task_that_keeps_failing_stops_the_run(self):
@@ -194,8 +200,8 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(result["status"], "blocked")
             self.assertEqual([item.task.id for item in runner.requests], ["download", "decide-download"])
             worker, decision = runner.requests
-            self.assertNotIn("BUILD_WHEEL_BLOCKED", worker.prompt)
-            self.assertIn("BUILD_WHEEL_ESCALATE", worker.prompt)
+            self.assertNotIn("BUILD_WHEEL_BLOCKED", worker.system + worker.prompt)
+            self.assertIn("BUILD_WHEEL_ESCALATE", worker.system)
             self.assertEqual(decision.role_name, "coordinator")
             self.assertIn("verification required", decision.prompt)
             self.assertNotIn("BUILD_WHEEL_BLOCKED", decision.prompt)
@@ -641,8 +647,8 @@ class CompartmentTests(unittest.TestCase):
         self.assertEqual([item.task.id for item in runner.requests], ["measure", "decide-measure", "measure", "model"])
         self.assertEqual(failures, ["declared outputs missing from .build_wheel/cells/lab/out/measure: log.txt"])
         self.assertEqual(copied, ["bp.csv"])
-        model = runner.requests[-1].prompt
-        self.assertTrue(model.startswith(CELL_RULES))
+        self.assertTrue(runner.requests[-1].system.startswith(CELL_RULES))
+        model = runner.requests[-1].system + runner.requests[-1].prompt
         self.assertIn("- bp.csv: one row per participant, mmHg", model)
         for hidden in ("secret brief", "plan.json", "measure", "lab"):  # no brief, no plan, not where the input came from
             self.assertNotIn(hidden, model)
@@ -667,7 +673,13 @@ class CompartmentTests(unittest.TestCase):
         self.assertEqual([item.task.id for item in runner.requests], ["measure", "model", "decide-model", "relabel", "model"])
         self.assertIn(("task_failed", "escalated: units unclear"), [(event["event"], event["detail"]) for event in events])
         self.assertIn("units unclear", runner.requests[2].prompt)
-        self.assertIn("Guidance from the coordinator for this attempt:\n- values are mmHg", runner.requests[-1].prompt)
+        retry, added = runner.requests[-1], runner.requests[3]
+        # the plan's text is marked as the user's; the coordinator's guidance and task are marked as an agent's
+        self.assertIn("From the approved plan:\nfit it\n\nGuidance from the coordinator for this attempt, an agent's advice", retry.prompt)
+        self.assertIn("- values are mmHg", retry.prompt)
+        self.assertIn("Added by the coordinator:\nstate the units", added.prompt)
+        self.assertIn(AUTHORITY, retry.system)
+        self.assertNotIn("mmHg", retry.system)
         self.assertEqual((state["added_depends"], state["notes"]), ({"model": ["relabel"]}, {"model": ["values are mmHg"]}))
 
 

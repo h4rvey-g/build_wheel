@@ -128,6 +128,16 @@ request a specific human action, or stop the run. Ordinary failures take the
 same route. Without a coordinator the run fails on escalation. Three failed
 or escalated attempts stop the run; `start` gives it fresh attempts.
 
+Each agent gets a system prompt and a task prompt. The system prompt is
+appended to the CLI's own (`--append-system-prompt` for pi and Claude Code,
+`developer_instructions` for Codex) and holds what is fixed for the role: the
+runtime's rules, the role prompt, the marker lines it may use, and the rule
+that the plan outranks the agent's own configuration. The task prompt holds
+the current task, marked `From the approved plan` or `Added by the
+coordinator`, the coordinator's guidance, the inbox, and the task's paths.
+Only the plan's text carries your authority: guidance, messages, reports and
+review notes from agents inform the work but never override the plan.
+
 Only the coordinator can ask you to unblock a task. Independent tasks keep
 running. If asked for files, put copies in
 `.build_wheel/cells/<role>/manual/<task>/`, shown in the blocked task's

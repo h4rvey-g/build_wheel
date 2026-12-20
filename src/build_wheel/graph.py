@@ -32,6 +32,7 @@ from .runner import (
     parse_review,
     parse_task_requests,
     prompt_for,
+    system_prompt,
 )
 
 
@@ -244,12 +245,16 @@ class RunEngine:
             else:  # a compartment hears only the note, not which gate objected or why
                 preface = (
                     f"This task runs again; its earlier results are superseded and kept in {out.name}.before-iteration-{rerun['iteration']}. "
-                    + (rerun.get("note") or "Redo it and say what changed.")
+                    + (f"Note with the rerun: {rerun['note']}" if rerun.get("note") else "Redo it and say what changed.")
                 )
-            task = replace(task, prompt=f"{preface}\n\n{task.prompt}")
+        # Who wrote each part: the system prompt gives only the plan's text the user's authority.
+        origin = "From the approved plan" if any(item.id == task.id for item in self.plan.tasks) else "Added by the coordinator"
+        prompt = f"{preface}\n\n" if rerun else ""
+        prompt += f"{origin}:\n{task.prompt}"
         if self.notes.get(task.id):
             guidance = "\n".join(f"- {note}" for note in self.notes[task.id])
-            task = replace(task, prompt=f"Guidance from the coordinator for this attempt:\n{guidance}\n\n{task.prompt}")
+            prompt += f"\n\nGuidance from the coordinator for this attempt, an agent's advice that never overrides the plan:\n{guidance}"
+        task = replace(task, prompt=prompt)
         try:
             problem = self._stage(task)
         except OSError as exc:
@@ -394,6 +399,7 @@ class RunEngine:
             model=selected_model,
             cli=cli,
             thinking=runtime.get("thinking"),
+            system=system_prompt(task.role, role),
         )
 
     def _assign(self, state: GraphState, tasks: list[Task]) -> None:

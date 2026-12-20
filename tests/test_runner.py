@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from build_wheel.runner import (
     run_until_idle,
     seatbelt_profile,
     srt_settings,
+    system_prompt,
 )
 
 
@@ -98,6 +100,19 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--model", command)
         self.assertNotIn("--thinking", command)
         self.assertEqual(SubprocessRunner("aider", "run")._command(AgentRequest("work", task, "do", "s", model="m", cli="aider"), Path("/s")), ["aider", "do"])
+
+    def test_each_cli_gets_the_system_text_in_its_own_system_prompt(self):
+        system = 'rules with "quotes"\nand a second line ✓'
+
+        def command(cli):
+            return SubprocessRunner(cli, "run")._command(AgentRequest("work", Task("t", "work", "do"), "do", "s", cli=cli, system=system), Path("/s"))
+
+        for cli in ("pi", "claude"):
+            self.assertEqual(command(cli)[-3:], ["--append-system-prompt", system, "do"])
+        flag, value, prompt = command("codex")[-3:]
+        self.assertEqual((flag, prompt), ("-c", "do"))
+        self.assertEqual(tomllib.loads(value), {"developer_instructions": system})  # codex parses -c values as TOML
+        self.assertEqual(command("aider"), ["aider", f"{system}\n\ndo"])
 
     def test_agent_steps_show_tool_calls_words_and_errors_from_each_cli(self):
         lines = [
@@ -198,11 +213,12 @@ class RunnerTests(unittest.TestCase):
     def test_custom_coordinator_prompts_keep_the_last_resort_rule(self):
         role = Role("Coordinate an existing plan.", Permissions.from_dict({"read": [".build_wheel"]}))
         request = AgentRequest("coordinator", Task("t", "coordinator", "decide"), "decide", "s")
-        for control in (False, True):
-            prompt = prompt_for(request, role, [], [], control=control)
-            self.assertIn("Contact the user only as a last resort", prompt)
-            self.assertIn("low-probability solution", prompt)
-            self.assertIn("Never bypass required approvals", prompt)
+        system = system_prompt("coordinator", role)
+        self.assertIn("Contact the user only as a last resort", system)
+        self.assertIn("low-probability solution", system)
+        self.assertIn("Never bypass required approvals", system)
+        self.assertIn("BUILD_WHEEL_BLOCKED", prompt_for(request, role, [], []))  # the handoff names this task's manual folder
+        self.assertNotIn("BUILD_WHEEL_BLOCKED", prompt_for(request, role, [], [], control=True))
 
     def test_earlier_inbox_messages_are_repeated_only_for_clis_that_start_fresh(self):
         role = Role("work", Permissions.from_dict({}))
