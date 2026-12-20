@@ -99,6 +99,7 @@ class ViewTests(unittest.TestCase):
                 state={"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0},
                 events=[
                     {"time": 10, "event": "task_started", "role": "qa", "task": "build", "detail": ""},
+                    {"time": 19, "event": "decision_requested", "role": "coordinator", "task": "build"},
                     {"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"},
                 ],
             )
@@ -106,6 +107,8 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view.tasks[0].status, "blocked")
         self.assertIn("build needs: log in to CHARLS", render_header(view).plain)
         self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
+        self.assertIn("manual files .build_wheel/cells/qa/manual/build/", render_task(view, "build").plain)
+        self.assertIn("coordinator assessing build", render_activity(view))
         self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view))
 
     def test_task_detail_shows_its_interface(self):

@@ -180,6 +180,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(parse_blocked("BUILD_WHEEL_BLOCKED need the API key"), "need the API key")
         self.assertIsNone(parse_blocked("all done"))
 
+    def test_custom_coordinator_prompts_keep_the_last_resort_rule(self):
+        role = Role("Coordinate an existing plan.", Permissions.from_dict({"read": [".build_wheel"]}))
+        request = AgentRequest("coordinator", Task("t", "coordinator", "decide"), "decide", "s")
+        for control in (False, True):
+            prompt = prompt_for(request, role, [], [], control=control)
+            self.assertIn("Contact the user only as a last resort", prompt)
+            self.assertIn("low-probability solution", prompt)
+            self.assertIn("Never bypass required approvals", prompt)
+
     def test_earlier_inbox_messages_are_repeated_only_for_clis_that_start_fresh(self):
         role = Role("work", Permissions.from_dict({}))
         new, earlier = [Message("qa", "work", "fresh news")], [Message("qa", "work", "old news")]

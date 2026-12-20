@@ -119,19 +119,26 @@ build-wheel reject .  # keep the results instead, then continue
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
-Workers fix and rerun their own failing checks. A compartment that lacks
-context, finds conflicting instructions, or needs a fix outside its paths
-escalates instead of guessing: its task stops and the coordinator decides at
-once to retry it with a note, add a fix task and make the retry wait for it,
-hand it to a person, or stop the run. A failed task goes the same way. A task
-that fails or escalates three times stops the run, and `start` continues it with
-fresh attempts. Stopping starts no new tasks and lets the running ones finish.
-A worker that needs something only a person can
-provide (access, credentials missing from the project, a choice the approved
-plan leaves to the user)
-blocks its task with that action instead of failing; tasks that don't
-depend on it keep running, and once you have done it, `start` reruns the task. An agent that prints nothing for two hours is
-stopped as stalled, which counts as a failed attempt. Marker lines the runtime
+Workers fix and rerun their own failing checks. A worker or reviewer that
+cannot proceed sends `BUILD_WHEEL_ESCALATE`. Even a `BUILD_WHEEL_BLOCKED`
+from an older worker prompt goes to the coordinator for a decision, not
+straight to you. The coordinator checks existing resources and permissions,
+then can resolve the problem and retry with guidance, schedule a prerequisite,
+request a specific human action, or stop the run. Ordinary failures take the
+same route. Without a coordinator the run fails on escalation. Three failed
+or escalated attempts stop the run; `start` gives it fresh attempts.
+
+Only the coordinator can ask you to unblock a task. Independent tasks keep
+running. If asked for files, put copies in
+`.build_wheel/cells/<role>/manual/<task>/`, shown in the blocked task's
+details. Keep your originals elsewhere. The runtime preserves this directory
+across retries, resumes and reruns. `in/<task>/` is for automatic transfers:
+the runtime replaces declared paths, including whole declared directories,
+but leaves unrelated files from older handoffs alone. Once the run has paused
+and you have done the requested action, `start` retries the task.
+
+Stopping starts no new tasks and lets the running ones finish. An agent that
+prints nothing for two hours is stopped as stalled, which counts as a failed attempt. Marker lines the runtime
 drops, such as a message to a role outside the contact list, appear in the
 activity with the reason. `status` reports a run whose runner process died as
 `runner exited`.

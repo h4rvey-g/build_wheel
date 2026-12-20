@@ -171,7 +171,11 @@ Extend the coordinator's role prompt, keeping the preset's duties, with:
   - route results through declared inputs and outputs, redact them in a
     coordinator task before they go downstream, and write units, formats,
     timing, and quality bars into every output spec;
-  - keep the master map complete, and answer escalations from it.
+  - keep the master map complete. Check escalations against it, the approved
+    permissions and existing resources;
+  - treat interrupting the user as a last resort. Pursue every plausible,
+    authorized way to resolve an obstacle, even if the chance of success is
+    small. Change tactics when an attempt fails rather than repeat it.
 
 Give the other core roles (integrator, qa) the confidentiality task, so they
 know what to withhold from what they hand to compartments.
@@ -186,22 +190,26 @@ Workers finish their own tasks: a failed check means find the cause, fix it
 within the task's paths, and rerun the checks until they pass. Write failure
 handling in task prompts as fix-and-rerun too.
 
-A compartment escalates when it lacks context, finds instructions that
-conflict with what it sees, or needs a fix outside its paths. Its task stops
-and the coordinator decides at once: retry with a note (opening exactly the
-context that task needs), add a task for the role that owns the fix and make
-the retry wait for it, hand it to a person, or stop the run. Failed tasks reach
-the coordinator the same way. Three failed or escalated attempts of one task
-stop the run.
+Tell workers and reviewers to escalate any obstacle they cannot resolve,
+even when they think a person is needed. Use `BUILD_WHEEL_ESCALATE` with what
+they tried and what is missing. A message waits for the recipient's next
+task; an escalation calls the coordinator immediately. Older worker prompts
+that emit `BUILD_WHEEL_BLOCKED` also trigger that decision.
 
-Core roles may also message the coordinator with a problem and the option they
-chose, then carry on; the coordinator reads it in its next task that depends on
-theirs.
+The coordinator assesses the obstacle independently. Resolve it within the
+approved scope and retry with a local note, add a prerequisite and make the
+retry wait for it, or stop if the task cannot proceed. Failed tasks take the
+same route. Three failed or escalated attempts of one task stop the run.
 
-Blocking is for what only a person can provide, such as access, credentials
-missing from the project, or a choice the approved plan leaves to the user. The worker blocks its task
-with the exact action required; tasks that don't depend on it keep running, and
-`start` reruns it once the person has done it.
+Only the coordinator may interrupt the user, and only when their action is
+indispensable or an urgent risk needs their immediate attention. Respect
+required approvals, identity checks and decisions reserved for the user.
+Summarize what was tried, why it failed and the smallest action the user
+must take. If the user must supply files, ask for copies in
+`.build_wheel/cells/<role>/manual/<task>/` of the affected task. Preserve the
+originals. Never use `in/<task>/` for handoffs: declared inputs there are
+refreshed on each attempt. Independent tasks keep running; `start` retries
+the held task after the person has acted.
 
 ## After approval
 

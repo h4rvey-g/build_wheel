@@ -18,7 +18,7 @@ from textual.widgets import DataTable, Footer, Static, Tree
 
 from .activity import RunStore
 from .cli import LaunchError, decide, launch
-from .models import Plan, PlanError, Task, ancestors, effective_role, run_order
+from .models import Plan, PlanError, Task, ancestors, effective_role, manual_dir, run_order
 from .plan import check_plan, load_plan, plan_path
 
 TASK_STYLE = {
@@ -43,6 +43,7 @@ EVENTS = {
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
+    "decision_requested": ("→", "magenta", "coordinator assessing {task}"),
     "decision_retry": ("↻", "magenta", "coordinator retries {task} {detail}"),
     "decision_stopped": ("■", "red", "coordinator stopped the run at {task}: {detail}"),
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
@@ -422,6 +423,8 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append("nothing, can run first", "dim")
     if item.task.inputs:
         text.append("\ntakes        " + ", ".join(f"{name} from {source}" for source, names in item.task.inputs.items() for name in names))
+    if item.status == "blocked" and not (view.proposal and view.proposal["gate"] == task_id):
+        text.append(f"\nmanual files {manual_dir(item.task.role, task_id)}/")
     if item.task.outputs:
         text.append("\ndelivers     " + "; ".join(f"{name}: {spec}" for name, spec in item.task.outputs.items()))
     writes = role.permissions.write

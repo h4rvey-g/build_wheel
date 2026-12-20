@@ -22,6 +22,11 @@ def in_dir(role_name: str, task_id: str) -> str:
     return f"{cell(role_name)}/in/{task_id}"
 
 
+def manual_dir(role_name: str, task_id: str) -> str:
+    """Files supplied by a person, separate from staged upstream outputs."""
+    return f"{cell(role_name)}/manual/{task_id}"
+
+
 def out_dir(role_name: str, task_id: str) -> str:
     return f"{cell(role_name)}/out/{task_id}"
 

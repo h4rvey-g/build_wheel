@@ -166,19 +166,63 @@ class GraphTests(unittest.TestCase):
             self.assertEqual([item.task.id for item in runner.requests], ["coordinate", "new-task"])
             self.assertIn("new-task", RunStore(root).load()["completed"])
 
-    def test_a_blocked_task_stops_the_run_without_the_coordinator_and_reruns_on_continue(self):
+    def test_a_worker_block_goes_to_the_coordinator_before_a_human_handoff(self):
+        plan = compartment_plan([{"id": "download", "role": "lab", "prompt": "obtain files", "review": {"by": "stats"}}])
+        runner = FakeRunner([
+            AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"verification required"}', ""),
+            AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"human","reason":"confirm authorized access"}', ""),
+        ])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            blocked = AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"log in to CHARLS"}', "")
-            runner = FakeRunner([blocked])
-            result = RunEngine(root, self.make_plan(), runner, "run1").run()
+            result = RunEngine(root, plan, runner, "run1").run()
             self.assertEqual(result["status"], "blocked")
-            self.assertEqual([item.task.id for item in runner.requests], ["first"])
-            self.assertIn(("task_blocked", "log in to CHARLS"), [(event["event"], event["detail"]) for event in read_events(root)])
+            self.assertEqual([item.task.id for item in runner.requests], ["download", "decide-download"])
+            worker, decision = runner.requests
+            self.assertNotIn("BUILD_WHEEL_BLOCKED", worker.prompt)
+            self.assertIn("BUILD_WHEEL_ESCALATE", worker.prompt)
+            self.assertEqual(decision.role_name, "coordinator")
+            self.assertIn("verification required", decision.prompt)
+            self.assertNotIn("BUILD_WHEEL_BLOCKED", decision.prompt)
+            self.assertIn("BUILD_WHEEL_DECISION", decision.prompt)
+            self.assertIn(("decision_requested", "coordinator"), [(e["event"], e["role"]) for e in read_events(root)])
+            manual = ".build_wheel/cells/lab/manual/download"
+            self.assertIn(manual, decision.prompt)
+            self.assertEqual([e["detail"] for e in read_events(root) if e["event"] == "task_blocked"], ["confirm authorized access"])
             self.assertEqual(RunStore(root).load()["completed"], [])
-            runner = FakeRunner()
-            self.assertEqual(RunEngine(root, self.make_plan(), runner, "run1").run()["status"], "completed")
-            self.assertEqual([item.task.id for item in runner.requests], ["first", "second"])
+            supplied = root / manual / "source.txt"
+            supplied.write_text("original")
+            runner = FakeRunner([AgentResult(0, "done", ""), AgentResult(0, VERDICT % ("pass", ""), "")])
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertEqual([item.role_name for item in runner.requests], ["lab", "stats"])
+            self.assertIn(manual, runner.requests[0].prompt)
+            self.assertEqual(supplied.read_text(), "original")
+
+    def test_only_the_coordinator_can_block_its_own_task_directly(self):
+        plan = compartment_plan([{"id": "choice", "role": "coordinator", "prompt": "choose"}])
+        runner = FakeRunner([AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"approval required"}', "")])
+        with tempfile.TemporaryDirectory() as directory:
+            result = RunEngine(Path(directory), plan, runner, "run1").run()
+        self.assertEqual(result["blocked"], ["choice"])
+        self.assertEqual([item.task.id for item in runner.requests], ["choice"])
+
+    def test_reviewer_block_on_a_coordinator_task_can_be_resolved_without_a_person(self):
+        plan = compartment_plan([{"id": "check", "role": "coordinator", "prompt": "prepare", "review": {"by": "stats"}}])
+        runner = FakeRunner([
+            AgentResult(0, "ready", ""),
+            AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"missing units"}', ""),
+            AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry","note":"units are mm"}', ""),
+            AgentResult(0, "ready", ""),
+            AgentResult(0, VERDICT % ("pass", ""), ""),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = RunEngine(root, plan, runner, "run1").run()
+            self.assertNotIn("task_blocked", [e["event"] for e in read_events(root)])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(runner.requests[2].task.id, "decide-check")
+        self.assertIn("reviewer stats", runner.requests[2].prompt)
+        self.assertIn("missing units", runner.requests[2].prompt)
+        self.assertIn("units are mm", runner.requests[-1].prompt)
 
     def test_a_resumed_role_is_shown_each_message_once_and_again_after_a_failed_attempt(self):
         data = template_plan()
@@ -319,21 +363,31 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(runner.requests[1].task.depends_on, ("coordinate",))
 
-    def test_a_blocked_task_holds_only_the_tasks_that_depend_on_it(self):
-        plan = parallel_plan(
-            {"data": "data", "docs": "docs"},
-            [
-                {"id": "fetch", "role": "data", "prompt": "x"},
-                {"id": "write", "role": "docs", "prompt": "y"},
-                {"id": "analyse", "role": "docs", "prompt": "z", "depends_on": ["fetch"]},
-            ],
-        )
+    def test_a_worker_without_a_coordinator_cannot_request_human_action(self):
+        plan = parallel_plan({"lab": "src"}, [{"id": "fetch", "role": "lab", "prompt": "fetch"}])
+        runner = FakeRunner([AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"need help"}', "")])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            runner = TrackingRunner({"fetch": AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"log in"}', "")})
+            result = RunEngine(root, plan, runner, "run1").run()
+            self.assertEqual(result["status"], "failed")
+            self.assertNotIn("task_blocked", [e["event"] for e in read_events(root)])
+
+    def test_a_blocked_task_holds_only_the_tasks_that_depend_on_it(self):
+        plan = compartment_plan([
+            {"id": "fetch", "role": "lab", "prompt": "x"},
+            {"id": "write", "role": "stats", "prompt": "y"},
+            {"id": "analyse", "role": "stats", "prompt": "z", "depends_on": ["fetch"]},
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = TrackingRunner({
+                "fetch": AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"log in"}', ""),
+                "decide-fetch": AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"confirm access"}', ""),
+            })
             result = RunEngine(root, plan, runner, "run1").run()
             self.assertEqual(result["status"], "blocked")
             self.assertEqual(RunStore(root).load()["completed"], ["write"])
+            self.assertEqual([e["detail"] for e in read_events(root) if e["event"] == "task_blocked"], ["confirm access"])
         self.assertNotIn("analyse", [request.task.id for request in runner.requests])
 
     def test_a_task_that_gives_up_stops_new_launches_but_running_tasks_finish(self):
@@ -501,6 +555,45 @@ def compartment_plan(tasks: list[dict]) -> Plan:
 
 
 class CompartmentTests(unittest.TestCase):
+    def test_resuming_an_old_download_preserves_files_left_in_its_inbox(self):
+        plan = compartment_plan([{"id": "download", "role": "lab", "prompt": "obtain files"}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            RunStore(root).save({"status": "blocked", "completed": [], "pending": ["download"]})
+            legacy = root / ".build_wheel/cells/lab/in/download"
+            legacy.mkdir(parents=True)
+            (legacy / "bundle.zip").write_bytes(b"user file")
+            runner = FakeRunner()
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertEqual((legacy / "bundle.zip").read_bytes(), b"user file")
+            self.assertIn(".build_wheel/cells/lab/in/download", runner.requests[0].prompt)
+
+    def test_retry_refreshes_automatic_inputs_but_preserves_manual_files(self):
+        plan = compartment_plan([
+            {"id": "measure", "role": "lab", "prompt": "x", "outputs": {"table": "data folder"}},
+            {"id": "fit", "role": "stats", "prompt": "y", "depends_on": ["measure"], "inputs": {"measure": ["table"]}},
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            RunStore(root).save({"status": "blocked", "completed": ["measure"]})
+            src = root / out_dir("lab", "measure") / "table"
+            src.mkdir(parents=True)
+            (src / "new.csv").write_text("recent")
+            cell = root / ".build_wheel/cells/stats"
+            for path in ("manual/fit/note", "in/fit/legacy", "in/fit/table/old.csv"):
+                (cell / path).parent.mkdir(parents=True, exist_ok=True)
+                (cell / path).write_text("previous")
+            runner = FakeRunner([
+                AgentResult(0, 'BUILD_WHEEL_BLOCKED {"reason":"need context"}', ""),
+                AgentResult(0, 'BUILD_WHEEL_DECISION {"action":"retry","note":"use the provided file"}', ""),
+            ])
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertIn("use the provided file", runner.requests[-1].prompt)
+            self.assertEqual((cell / "manual/fit/note").read_text(), "previous")
+            self.assertEqual((cell / "in/fit/legacy").read_text(), "previous")
+            self.assertEqual((cell / "in/fit/table/new.csv").read_text(), "recent")
+            self.assertFalse((cell / "in/fit/table/old.csv").exists())
+
     def test_outputs_reach_only_the_tasks_that_take_them_and_a_missing_one_fails_the_task(self):
         class Delivering(FakeRunner):
             """The lab writes bp.csv each time, but its log only on its second attempt."""

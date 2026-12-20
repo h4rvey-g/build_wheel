@@ -12,7 +12,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
-from .models import PLAN_DIR, Plan, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, out_dir, task_problem
+from .models import PLAN_DIR, Plan, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, task_problem
 from .runner import (
     ASSIGN_PREFIX,
     DECISION_PREFIX,
@@ -47,9 +47,9 @@ class GraphState(TypedDict, total=False):
     failure: str
 
 
-def _stops(output: str) -> bool:
-    """Whether an agent stopped the task for a person or for the coordinator."""
-    return bool(parse_blocked(output) or parse_escalation(output))
+def _stop_reason(output: str) -> str | None:
+    """Workers and reviewers in older runs may still use BLOCKED to request help."""
+    return parse_escalation(output) or parse_blocked(output)
 
 
 class MessageStore:
@@ -249,11 +249,14 @@ class RunEngine:
         if self.notes.get(task.id):
             guidance = "\n".join(f"- {note}" for note in self.notes[task.id])
             task = replace(task, prompt=f"Guidance from the coordinator for this attempt:\n{guidance}\n\n{task.prompt}")
-        missing = self._stage(task)
+        try:
+            problem = self._stage(task)
+        except OSError as exc:
+            problem = f"could not stage inputs: {exc}"
         request = self._request_for(task, role, task.prompt, instance=instance)
         request = replace(request, prompt=prompt_for(request, role, new, earlier, self._inputs(task)))
         self.store.activity.emit("task_started", role=task.role, task=task.id, instance=instance if role.instances > 1 else None)
-        work = (lambda: (AgentResult(1, "", missing), [])) if missing else (lambda: self._run_task(request, role))
+        work = (lambda: (AgentResult(1, "", problem), [])) if problem else (lambda: self._run_task(request, role))
         self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance)
 
     def _inputs(self, task: Task) -> dict[str, str]:
@@ -261,22 +264,31 @@ class RunEngine:
         return {name: self.tasks[source].outputs[name] for source, names in task.inputs.items() for name in names}
 
     def _stage(self, task: Task) -> str | None:
-        """Copy the task's inputs into its cell, without saying where they came from. Returns what's missing, if anything."""
-        inbox = self.project_root / in_dir(task.role, task.id)
-        shutil.rmtree(inbox, ignore_errors=True)
-        inbox.mkdir(parents=True)
-        (self.project_root / out_dir(task.role, task.id)).mkdir(parents=True, exist_ok=True)
+        """Refresh only declared inputs. Older runs told people to leave files in the inbox too."""
+        root = self.project_root.resolve()
+        inbox = root / in_dir(task.role, task.id)
+        for folder in (inbox, root / manual_dir(task.role, task.id), root / out_dir(task.role, task.id)):
+            if folder.resolve() != folder:
+                return f"refusing to stage through a symlink: {folder}"
+            folder.mkdir(parents=True, exist_ok=True)
         missing = []
         for source, names in task.inputs.items():
             for name in names:
-                origin, target = self.project_root / out_dir(self.tasks[source].role, source) / name, inbox / name
+                origin, target = root / out_dir(self.tasks[source].role, source) / name, inbox / name
+                if not origin.exists():
+                    missing.append(f"{source}/{name}")
+                    continue
+                if target.resolve() != target:
+                    return f"refusing to replace a linked input: {name}"
                 target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_dir():
+                    shutil.rmtree(target)  # a folder copy must not retain files removed upstream
+                else:
+                    target.unlink(missing_ok=True)
                 if origin.is_dir():
                     shutil.copytree(origin, target)
-                elif origin.exists():
-                    shutil.copy2(origin, target)
                 else:
-                    missing.append(f"{source}/{name}")
+                    shutil.copy2(origin, target)
         return f"inputs missing upstream: {', '.join(missing)}" if missing else None
 
     def _run_agent(self, request: AgentRequest, role: Role) -> AgentResult:
@@ -289,7 +301,7 @@ class RunEngine:
         """Do the task, reviewed if it has a review, then check that it delivered every declared output."""
         result, reviews = self._work(request, role)
         task = request.task
-        if result.ok and not any(_stops(item.output) for item in (result, *reviews)):
+        if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)):
             out = self.project_root / out_dir(task.role, task.id)
             missing = [name for name in task.outputs if not (out / name).exists()]
             if missing:
@@ -310,7 +322,7 @@ class RunEngine:
         outputs: list[str] = [result.output]
         reviews: list[AgentResult] = []
         round_number = 0
-        while result.ok and not _stops(result.output):
+        while result.ok and not _stop_reason(result.output):
             round_number += 1
             report = result.output.strip()[-REPORT_CHARS:] or "(no report)"
             asked = Task(task.id, review.by, self._review_prompt(task, round_number, report))
@@ -323,8 +335,8 @@ class RunEngine:
             joined = "\n".join(outputs)
             if not verdict_result.ok:
                 return AgentResult(verdict_result.exit_code, joined, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews
-            if _stops(verdict_result.output):
-                return AgentResult(0, joined, ""), reviews  # the caller blocks or escalates the task on the reviewer's reason
+            if _stop_reason(verdict_result.output):
+                return AgentResult(0, joined, ""), reviews  # the caller escalates the reviewer's reason
             verdict = parse_review(verdict_result.output)
             if verdict is None:
                 return AgentResult(1, joined, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews
@@ -392,7 +404,7 @@ class RunEngine:
         )
         asked = Task("assign", "coordinator", prompt)
         request = self._request_for(asked, coordinator, prompt, session=f"{self.run_id}-coordinator-assign")
-        result = self._run_agent(replace(request, prompt=prompt_for(request, coordinator, [], [])), coordinator)
+        result = self._run_agent(replace(request, prompt=prompt_for(request, coordinator, [], [], control=True)), coordinator)
         chosen = parse_assignments(result.output) if result.ok else {}
         for task in tasks:
             role = chosen.get(task.id)
@@ -481,8 +493,11 @@ class RunEngine:
         if task.review:
             for review in reviews:
                 self._record_messages(review, replace(task, role=task.review.by), self.plan.roles[task.review.by])
-        blocked = parse_blocked(result.output) or next(filter(None, (parse_blocked(review.output) for review in reviews)), None)
-        escalated = None if blocked else parse_escalation(result.output) or next(filter(None, (parse_escalation(review.output) for review in reviews)), None)
+        # A reviewer can ask for help even when the task owner is the coordinator.
+        blocked = parse_blocked(result.output) if task.role == "coordinator" else None
+        escalated = None if blocked else _stop_reason(result.output)
+        if reviews and (reason := _stop_reason(reviews[-1].output)):
+            escalated = f"reviewer {task.review.by}: {reason}"
         rerun = first_marker(result.output, RERUN_PREFIX, "from") if task.gate and result.ok and not (blocked or escalated) else None
         if rerun:
             target, reason = rerun["from"], str(rerun.get("reason") or "").strip() or "no reason given"
@@ -504,7 +519,6 @@ class RunEngine:
         elif rerun:
             self._rerun(state, task_id, target, reason, note)
         elif blocked:
-            # Only a person can unblock it, so the coordinator and retries would only spend agent time; `start` reruns the task.
             state["blocked"].append(task_id)
             self.store.activity.emit("task_blocked", role=task.role, task=task.id, detail=blocked)
         elif result.ok and not escalated:
@@ -562,9 +576,14 @@ class RunEngine:
         prompt = (
             f"Task {failed.id!r}, done by {failed.role}, needs your decision: {state.get('failure', 'unknown')}\n\n"
             f"Its prompt:\n{failed.prompt}\n\nNotes you gave it before:\n{notes}\n\n"
+            "Assess the reported obstacle independently. Check the approved plan, existing inputs and permissions. "
+            "Resolve it within your authority if possible, or arrange a fix and give the worker concrete retry instructions. "
+            "Only request a human for a step that actually requires one, such as identity verification, consent or a reserved decision. "
+            f"If a person must supply files, direct them to {manual_dir(failed.role, failed.id)}/, not the staged input directory. "
+            "Do not request credentials in files or messages.\n"
             "Decide how it goes on, and emit one line exactly in one of these forms:\n"
             f'{DECISION_PREFIX}{{"action":"retry","note":"what the worker is told for its next attempt","after":[]}}\n'
-            f'{DECISION_PREFIX}{{"action":"human","reason":"the exact action a person must take"}}\n'
+            f'{DECISION_PREFIX}{{"action":"human","reason":"what you tried, why you cannot proceed, and the minimum user action"}}\n'
             f'{DECISION_PREFIX}{{"action":"stop","reason":"why the run cannot go on"}}\n'
             'When another role must fix something before the retry, add a task for it and list its id in "after". '
             "The worker sees the note and nothing else of this decision, so give it what its task needs and keep the rest of the plan out."
@@ -572,7 +591,8 @@ class RunEngine:
         asked = Task(f"decide-{failed.id}", "coordinator", prompt)
         role = effective_role(coordinator, asked)
         request = self._request_for(asked, role, prompt, session=f"{self.run_id}-coordinator-decide")
-        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [])), role)
+        self.store.activity.emit("decision_requested", role="coordinator", task=failed.id)
+        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
         self._record_messages(result, asked, role)
         if not result.ok:
             state["status"] = "failed"
@@ -582,7 +602,9 @@ class RunEngine:
         new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))
         self._reject(asked, rejected)
         self._add_tasks(state, list(new_tasks), asked)
-        decision = {"action": "retry"}  # a coordinator that gives no valid decision lets the worker try again
+        decision = {"action": "retry"}
+        if reason := parse_blocked(result.output):  # older coordinator sessions may use their normal handoff marker
+            decision = {"action": "human", "reason": reason}
         for line, value in marker_values(result.output, DECISION_PREFIX):
             if isinstance(value, dict) and value.get("action") in ("retry", "human", "stop"):
                 decision = value

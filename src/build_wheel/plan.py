@@ -47,8 +47,9 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         findings.append(("error", "the brief or acceptance checks are still the `init` template"))
     core = [name for name, role in plan.roles.items() if is_core(role)]
     findings.append(("note", f"core roles, which see the brief, the whole plan and every cell: {', '.join(core) or 'none'}"))
-    # Every project runs as a strict confidential task, so the coordinator must carry this job's secret.
-    if "coordinator" in plan.roles and plan.roles["coordinator"].prompt == load_preset("coordinator").prompt:
+    # Older templates ended before the paragraph on contacting the user.
+    preset = load_preset("coordinator").prompt
+    if "coordinator" in plan.roles and plan.roles["coordinator"].prompt.strip() in (preset, preset.partition("\n\n")[0]):
         findings.append(("error", "the coordinator prompt is still the preset; write this job's confidentiality task and handling principles into it"))
     extra = [name for name in core if name not in PRESETS]
     if extra:

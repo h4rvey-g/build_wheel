@@ -102,6 +102,10 @@ class PlanTests(unittest.TestCase):
         errors = [message for level, message in check_plan(Plan.from_dict(data), Path(".")) if level == "error"]
         self.assertEqual(len(errors), 2)  # the template brief, and a coordinator without this job's secret
         self.assertIn("coordinator prompt is still the preset", errors[1])
+        prompt = data["roles"]["coordinator"]["prompt"]
+        self.assertIn("only as a last resort", prompt)
+        data["roles"]["coordinator"]["prompt"] = prompt.partition("\n\n")[0]
+        self.assertIn(("error", errors[1]), check_plan(Plan.from_dict(data), Path(".")))
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
         data["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
         data["roles"]["qa"]["permissions"]["write"] = ["src"]

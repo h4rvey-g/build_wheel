@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .activity import ActivityLog
-from .models import Role, Task, cell, in_dir, is_core, out_dir
+from .models import Role, Task, cell, in_dir, is_core, manual_dir, out_dir
 
 
 MESSAGE_PREFIX = "BUILD_WHEEL_MESSAGE "
@@ -40,8 +40,8 @@ CORE_RULES = """You are one agent in the core of a build_wheel run. The core see
 Rules for every core role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
 - Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. Messages and files for other roles carry only what their reader may know. The model providers running the agents and the AI tools and services you use are trusted; use them as the task needs.
-- Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. When the fix lies in another role's paths or the plan leaves a call open, message the coordinator (if it is in your contacts) with the problem and the option you chose, then carry on with that option.
-- Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it. If something outside your write paths must change, message the role that owns it, or name it in your final reply.
+- Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. If you cannot proceed, follow the escalation instructions below. Only the coordinator decides whether a person is needed.
+- Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it.
 - Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
 - Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.
 - A message reaches its recipient only when that role's next task starts, and a reply can only reach you in a later task. Do not wait for one: finish what you can now, and say what depends on the answer.
@@ -365,11 +365,12 @@ def parse_assignments(output: str) -> dict[str, str]:
 
 
 def prompt_for(
-    request: AgentRequest, role: Role, new: list[Message], earlier: list[Message], inputs: dict[str, str] | None = None
+    request: AgentRequest, role: Role, new: list[Message], earlier: list[Message], inputs: dict[str, str] | None = None, *, control: bool = False
 ) -> str:
     """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh.
 
     `inputs` maps each input file of the task to what it contains, as its producer declared.
+    `control` is a coordinator assignment or decision, not a task with a workspace of its own.
     """
     def listing(items: list[Message]) -> str:
         lines = []
@@ -390,6 +391,10 @@ def prompt_for(
         messages += f"\n\nEarlier messages, already read in previous tasks:\n{listing(earlier)}"
     task, name = request.task, request.role_name
     interface = f"Your cell: {cell(name)}"
+    if not control:
+        interface += f"\nCheck {manual_dir(name, task.id)}/ for files supplied by a person. Leave originals untouched."
+        if not inputs:
+            interface += f" Older runs may also have left files in {in_dir(name, task.id)}/."
     if inputs:
         interface += f"\nInputs, in {in_dir(name, task.id)}:\n" + "\n".join(f"- {item}: {spec}" for item, spec in inputs.items())
     if task.outputs:
@@ -399,16 +404,25 @@ def prompt_for(
     task_instruction = ""
     if name == "coordinator":
         task_instruction = (
+            "\nContact the user only as a last resort. Even a low-probability solution is worth trying if it is safe and authorized. "
+            "Check existing resources, try a different approach, or assign a bounded fix rather than relay a worker's request. "
+            "Keep independent work moving. Ask only when the user alone can unblock progress or must act now to prevent serious harm. "
+            "Never bypass required approvals. Briefly state what you tried, why it did not work, and the smallest action needed.\n"
             "\nTo add a bounded task, emit one line exactly in this form; inputs maps an upstream task to the outputs of it this task gets,\n"
             "and outputs maps each file the task delivers to its format, units and quality bar:\n"
             f'{TASK_PREFIX}{{"id":"task-id","role":"role-id","prompt":"task","depends_on":[],"inputs":{{}},"outputs":{{}}}}\n'
             "Only existing roles may be assigned. A dependency may refer to another task in the same batch.\n"
         )
+        if not control:
+            task_instruction += (
+                f"\nFor an unavoidable human handoff, emit one line. For user-supplied files use {manual_dir(name, task.id)}/:\n"
+                f'{BLOCKED_PREFIX}{{"reason":"what you tried, why you cannot proceed, and the minimum user action"}}\n'
+            )
     else:
         task_instruction = (
-            "\nWhen you cannot finish this task well on your own (missing context, conflicting instructions, a fix outside your paths),\n"
-            "stop and emit one line exactly in this form. The coordinator decides how the task goes on:\n"
-            f'{ESCALATE_PREFIX}{{"reason":"what you need and why"}}\n'
+            "\nIf you cannot proceed, even if the task says to block or you think a person is needed, "
+            "stop and escalate to the coordinator. Do not ask the user directly. Emit one line:\n"
+            f'{ESCALATE_PREFIX}{{"reason":"what you tried, what is missing and why"}}\n'
         )
     if task.gate:
         task_instruction += (
@@ -445,9 +459,6 @@ Credentials in files your allowed paths include, such as a dotenvx-encrypted .en
 read them with dotenvx (for example `dotenvx get PASSWORD -f .env`, or `dotenvx run -f .env -- <command>`) and use them directly.
 Keep them out of reports and outputs.
 
-Only if you cannot finish without something only a person can provide (access, credentials you cannot read from your paths, a choice the approved plan leaves to the user),
-stop and emit one line exactly in this form. The run pauses until a person does it and continues the run:
-{BLOCKED_PREFIX}{{"reason":"the exact action a person must take"}}
 {task_instruction}"""
 
 
