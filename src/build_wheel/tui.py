@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from rich.style import Style
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
@@ -65,6 +66,7 @@ PHASES = {
 }
 ATTENTION_EVENTS = {"task_blocked", "task_failed", "decision_failed", "decision_stopped"}
 CONFIRM_SECONDS = 3
+INDENT = "\n" + " " * 13  # continues a detail field under its value column
 ACTIVITY_LINES = 200
 
 
@@ -229,8 +231,11 @@ def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, afte
 
 
 def render_header(view: RunView) -> Text:
+    """Stable facts on the left, then what needs a person; running tasks go last, so a narrow screen cuts them first."""
     text = Text()
     text.append(f" {view.status.upper()} ", RUN_STYLE.get(view.status, "white on red"))
+    text.append(f"  {view.root.name}", "dim")
+    active = Text()
     if view.plan is None:
         text.append(f"  {view.error}", "red")
         return text
@@ -246,11 +251,13 @@ def render_header(view: RunView) -> Text:
         text.append(f" {done}/{total}", "bold")
         if view.iteration > 1:
             text.append(f"   iteration {view.iteration}", "magenta")
+        if view.status == "running" and view.started_at:
+            text.append(f"   elapsed {_duration(view.now - view.started_at)}", "dim")
         for item in view.tasks:
             if item.status == "running":
-                text.append(f"   ● {item.task.id} · {_worker(item)} · {_duration(view.now - item.starts[-1])}", "yellow")
+                active.append(f"   ● {item.task.id} · {_worker(item)} · {_duration(view.now - item.starts[-1])}", "yellow")
             elif item.status == "deciding":
-                text.append(f"   → coordinator assessing {item.task.id}", "magenta")
+                active.append(f"   → coordinator assessing {item.task.id}", "magenta")
             elif item.status == "blocked":
                 text.append(f"   ⊘ {item.task.id} needs: {item.error}", "red")
         finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
@@ -273,16 +280,13 @@ def render_header(view: RunView) -> Text:
         }.get(view.status, ("", ""))
         if reason[0]:
             text.append(f"   {reason[0]}", reason[1])
-        if view.status == "running" and view.started_at:
-            text.append(f"   elapsed {_duration(view.now - view.started_at)}", "dim")
     errors = sum(level == "error" for level, _ in view.findings)
     warnings = sum(level == "warning" for level, _ in view.findings)
     if errors:
         text.append(f"   ✗ {errors} plan error{'s' * (errors != 1)}", "red")
     elif warnings and view.status == "not started":
         text.append(f"   ⚠ {warnings} plan warning{'s' * (warnings != 1)}", "yellow")
-    text.append(f"   {view.root.name}", "dim")
-    return text
+    return text.append_text(active)
 
 
 def _worker(item: TaskView) -> str:
@@ -303,11 +307,12 @@ def task_rows(view: RunView) -> list[tuple[str, tuple[Text, Text, Text, Text]]]:
     rows = [_project_row(view)]
     for item in view.tasks:
         symbol, color = TASK_STYLE[item.status]
-        elapsed = Text(_duration(_task_time(view, item)), color if item.status == "running" else "", justify="right")
-        if item.reviews:
-            elapsed = Text(f"⟲{len(item.reviews)} ", "magenta", justify="right") + elapsed
+        elapsed = Text(justify="right")
         if len(item.starts) > 1:
-            elapsed = Text(f"↻{len(item.starts) - 1} ", "magenta", justify="right") + elapsed
+            elapsed.append(f"↻{len(item.starts) - 1} ", "magenta")
+        if item.reviews:
+            elapsed.append(f"⟲{len(item.reviews)} ", "magenta")
+        elapsed.append(_duration(_task_time(view, item)), color if item.status == "running" else "")
         rows.append((item.task.id, (Text(symbol, color), Text(item.task.id), elapsed, Text(_worker(item), "dim"))))
     return rows
 
@@ -350,7 +355,7 @@ def render_role(view: RunView, name: str) -> Text:
     text.append("\n\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
     text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
     text.append("\nmessages to  " + (", ".join(role.permissions.contact) or "nobody"))
-    text.append("\nmessages from " + (", ".join(senders) or "nobody"))
+    text.append("\nhears from   " + (", ".join(senders) or "nobody"))
     reviewed_by = sorted({item.task.review.by for item in mine if item.task.review})
     reviews_for = [item.task.id for item in view.tasks if item.task.review and item.task.review.by == name]
     if reviewed_by:
@@ -359,7 +364,7 @@ def render_role(view: RunView, name: str) -> Text:
         text.append("\nreviews      " + ", ".join(reviews_for), "magenta")
     gates = [f"{item.task.id} → {', '.join(item.task.gate.may_rerun_from)}" for item in mine if item.task.gate]
     if gates:
-        text.append("\nmay send back " + "; ".join(gates), "magenta")
+        text.append("\nsends back   " + INDENT.join(gates), "magenta")
     text.append("\n\nTasks\n", "bold")
     for item in mine:
         symbol, color = TASK_STYLE[item.status]
@@ -439,20 +444,21 @@ def render_task(view: RunView, task_id: str) -> Text:
     if not item.task.depends_on:
         text.append("nothing, can run first", "dim")
     if item.task.inputs:
-        text.append("\ntakes        " + ", ".join(f"{name} from {source}" for source, names in item.task.inputs.items() for name in names))
+        text.append("\ntakes        " + INDENT.join(f"{name} from {source}" for source, names in item.task.inputs.items() for name in names))
     if item.status == "blocked" and not (view.proposal and view.proposal["gate"] == task_id):
         text.append(f"\nmanual files {manual_dir(item.task.role, task_id)}/")
     if item.task.outputs:
-        text.append("\ndelivers     " + "; ".join(f"{name}: {spec}" for name, spec in item.task.outputs.items()))
+        text.append("\ndelivers     " + INDENT.join(f"{name}: {spec}" for name, spec in item.task.outputs.items()))
     writes = role.permissions.write
     reads = [path for path in role.permissions.read if path not in writes]
     text.append("\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
     text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
     text.append("\ncan message  ")
-    for recipient in role.permissions.contact:
+    for number, recipient in enumerate(role.permissions.contact):
         where = _reader(view, recipient, after=item.task.id)
+        text.append(INDENT if number else "")
         text.append(recipient, "" if where else "grey42 strike")
-        text.append(f" (read at {where})  " if where else " (no later task sure to read it)  ", "dim" if where else "grey42")
+        text.append(f" (read at {where})" if where else " (no later task sure to read it)", "dim" if where else "grey42")
     if not role.permissions.contact:
         text.append("nobody", "dim")
     inbox = [
@@ -482,7 +488,7 @@ class ActivityEntry:
 
 
 def _stamped(event: dict, symbol: str, color: str, line: Text) -> Text:
-    text = Text(time.strftime("%H:%M:%S  ", time.localtime(event.get("time", 0))), "dim")
+    text = Text().append(time.strftime("%H:%M:%S  ", time.localtime(event.get("time", 0))), "dim")
     text.append(f"{symbol} ", color)
     return text.append_text(line)
 
@@ -491,7 +497,7 @@ def _event_line(view: RunView, event: dict) -> Text:
     kind = event.get("event", "")
     if kind == "message_sent":
         recipient = event["recipient"]
-        line = Text(f"{event.get('role')} → {recipient}: ", "blue")
+        line = Text().append(f"{event.get('role')} → {recipient}: ", "blue")
         line.append(event.get("body", ""))
         where = _reader(view, recipient, sent_at=event.get("time", 0))
         line.append(f"  (read at {where})" if where else "  (no reader)", "dim")
@@ -549,7 +555,7 @@ def _task_activity(view: RunView, task: str, indices: list[int], item: TaskView 
     if item and item.status == "queued" and kind == "task_completed":
         label, symbol, color, detail = "Queued", "○", "dim", "Previous result superseded"
     attention = kind in ATTENTION_EVENTS
-    line = Text(f"{label:<13}", color)
+    line = Text().append(f"{label:<13}", color)
     for value, size, style in ((task, min(18, width // 6), "bold"), (actor, min(15, width // 7), "cyan")):
         column = Text(value, style)
         column.truncate(size, overflow="ellipsis", pad=True)
@@ -595,9 +601,11 @@ class ActivityTree(Tree[str | int]):
     """One line per task; the detail pane shows the full highlighted event."""
 
     ICON_NODE, ICON_NODE_EXPANDED = "▸ ", "▾ "
+    BINDINGS = (("space", "toggle_node", "Timeline"),)
 
     def render_label(self, node, base_style, style) -> Text:
-        label = super().render_label(node, base_style, style)
+        # A cursor nobody is using would grey out the top row, which is the one that most needs its colour.
+        label = super().render_label(node, base_style, style if self.has_focus else Style())
         if node.parent == self.root and not node.allow_expand:
             label = Text("  ") + label
         indent = self.guide_depth if node.parent != self.root else 0
@@ -620,7 +628,7 @@ class BuildWheelApp(App[None]):
     #main { height: 1fr; }
     #tasks { width: auto; max-width: 50%; height: 1fr; }
     #detail { width: 1fr; padding: 0 1; }
-    #activity { height: auto; max-height: 10; padding: 0 1; border-subtitle-color: $text-muted; }
+    #activity { height: auto; max-height: 10; padding: 0 1; }
     #activity:focus { max-height: 50%; border: round $accent; }
     #tasks, #detail, #activity {
         border: round $primary-darken-1;
@@ -633,7 +641,7 @@ class BuildWheelApp(App[None]):
     BINDINGS = [
         ("s", "start", "Start run"),
         ("s", "resume", "Continue run"),
-        ("x", "stop", "Stop after the running tasks"),
+        ("x", "stop", "Stop"),  # the confirmation says it waits for the running tasks
         ("a", "approve", "Approve going back"),
         ("n", "reject", "Keep the results"),
         ("r", "show_roles", "Roles"),
@@ -666,12 +674,11 @@ class BuildWheelApp(App[None]):
             yield DataTable(id="tasks", cursor_type="row", show_header=False)
             yield VerticalScroll(Static(id="detail-body"), id="detail")
         yield ActivityTree("activity", id="activity")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         activity = self.query_one(ActivityTree)
         activity.show_root = False
-        activity.border_subtitle = "l focus · Space timeline"
         table = self.query_one(DataTable)
         table.border_title = "Run order"
         # role goes last: it's the column to lose when the list is clipped, and the detail pane repeats it
@@ -755,14 +762,12 @@ class BuildWheelApp(App[None]):
 
     def on_descendant_focus(self, event: DescendantFocus) -> None:
         if isinstance(event.widget, ActivityTree):
-            event.widget.border_subtitle = "↑↓ select · Space timeline · Esc back"
             self.query_one("#detail").scroll_home(animate=False)
             self._render_detail()
             self.refresh_bindings()
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
         if isinstance(event.widget, ActivityTree) and self.is_mounted:
-            event.widget.border_subtitle = "l focus · Space timeline"
             self._render_detail()
             self.refresh_bindings()
 

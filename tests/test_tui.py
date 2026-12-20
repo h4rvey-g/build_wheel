@@ -61,6 +61,8 @@ class ViewTests(unittest.TestCase):
         self.assertEqual((review.key, build.key), ("review", "build"))
         self.assertIn("Running", review.line.plain)
         self.assertIn("11s · 1 message", build.line.plain)
+        # only the label takes the phase colour; the rest of the row keeps the default
+        self.assertEqual((build.line.style, [s.style for s in build.line.spans if "11s" in build.line.plain[s.start : s.end]]), ("", []))
         self.assertEqual(build.steps, [2, 1, 0])
         self.assertIn("built and tested", render_activity(view, role="coordinator"))
         self.assertNotIn("built and tested", render_activity(view, role="integrator"))
@@ -200,7 +202,7 @@ class ViewTests(unittest.TestCase):
         self.assertIn("reviewed by  qa", analyst)
         qa = render_role(view, "qa").plain
         self.assertIn("reviews      draw", qa)
-        self.assertIn("may send back check → draw", qa)
+        self.assertIn("sends back   check → draw", qa)
         tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
         self.assertEqual(tasks["draw"][2:], ["⟲1 20s", "analyst#2"])
         self.assertEqual(tasks["survey"][3], "—")
