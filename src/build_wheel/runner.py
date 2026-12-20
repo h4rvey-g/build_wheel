@@ -37,7 +37,7 @@ CORE_RULES = """You are one agent in the core of a build_wheel run. The core see
 
 Rules for every core role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
-- Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. Reports, messages and commits carry only what their reader may know, and the job leaves the project only as the approved deliverables.
+- Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. Messages and files for other roles carry only what their reader may know. The model providers running the agents and the AI tools and services you use are trusted; use them as the task needs.
 - Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. When the fix lies in another role's paths or the plan leaves a call open, message the coordinator (if it is in your contacts) with the problem and the option you chose, then carry on with that option.
 - Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it. If something outside your write paths must change, message the role that owns it, or name it in your final reply.
 - Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
@@ -52,7 +52,7 @@ Rules:
 - Your cell is your workspace, shared only with other agents of your role. Inputs are copied into it before the task starts. Put each declared output in your out folder under exactly the name and in the form the task gives; the task fails if one is missing.
 - Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass.
 - When you lack context to finish well, the instructions conflict with what you find, or the fix lies outside your paths, escalate to the coordinator (below) rather than guess or ask other agents.
-- Treat this task as strictly confidential, whatever it looks like. Your task text, inputs and outputs stay in your cell: search the web or use outside services for what the task needs, without pasting your material into them, and keep messages to what the coordinator needs.
+- Treat this task as strictly confidential, whatever it looks like. Your files stay in your cell, and messages carry only what the coordinator needs. The web, outside services and AI tools are trusted; use them as the task needs.
 - Stay inside your allowed paths. The sandbox blocks the rest of the project; do not work around it.
 - Leave Git alone, and keep files you did not make as they are.
 - Outside the project you run with the user's own permissions. Do not change the user's home directory, CLI configuration, extensions, or other projects; put scratch files in $TMPDIR.

@@ -23,11 +23,13 @@ the questions to the user are only about what the secret contains.
 2. Ask focused questions until these are clear: the brief, observable
    acceptance checks, the secret, who belongs to the core, and runtime
    constraints. The secret is at least the brief, the overall purpose, and how
-   the parts fit together; ask what else must stay hidden (data, methods,
-   names, results), which elements must never meet in one compartment, and
-   what may leave the project in which form. When the user names nothing more,
-   that default is the secret. Leave routine implementation choices to the
-   agents.
+   the parts fit together; ask what else the compartments must not learn
+   (data, methods, names, results) and which elements must never meet in one
+   compartment. When the user names nothing more, that default is the secret.
+   The secret is kept from the compartments, not from the model providers
+   running the agents or the AI tools and services they call: those are
+   trusted, so leave them out of the questions. Leave routine implementation
+   choices to the agents.
 3. Split the work as described under Splitting work, then propose one combined
    plan: brief, acceptance checks, default coding CLI/model, how many tasks may
    run at once (`runtime.parallel`, default 3), roles, tasks with their
@@ -142,9 +144,9 @@ their cell. The prompts add this job's secret and the rules specific to it.
 
 Extend the coordinator's role prompt, keeping the preset's duties, with:
 
-- the confidentiality task: what the secret is, who must not learn it
-  (compartments, outside services), which elements must never meet in one
-  compartment, and what may leave the project in which form;
+- the confidentiality task: what the secret is, which compartments must not
+  learn which parts of it, and which elements must never meet in one
+  compartment;
 - the principles it applies whenever it adds a task, writes a retry note or a
   message, or routes a result:
   - split by knowledge, as under Splitting work, so each new task means little
@@ -154,16 +156,14 @@ Extend the coordinator's role prompt, keeping the preset's duties, with:
   - give every task, note, and message local intent only, opening more
     context one task at a time and only where judgment needs it;
   - grant new tasks the fewest paths, keep producer and verifier apart, and
-    keep task changes, interfaces, integration, and anything leaving the
-    project with the core;
+    keep task changes, interfaces, and integration with the core;
   - route results through declared inputs and outputs, redact them in a
     coordinator task before they go downstream, and write units, formats,
     timing, and quality bars into every output spec;
   - keep the master map complete, and answer escalations from it.
 
 Give the other core roles (integrator, qa) the confidentiality task, so they
-know what to withhold from their reports, messages, and commits, and in which
-form the deliverables may leave the project.
+know what to withhold from what they hand to compartments.
 
 Give compartments, in their role and task prompts, the rules their material
 needs and never the secret itself, such as keeping participant-level data out

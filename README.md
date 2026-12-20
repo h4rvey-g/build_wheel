@@ -93,8 +93,8 @@ extensions, MCP servers, skills, and logins. They can also read and write
 anything else your user can, including your home directory and CLI config.
 So compartments are closed inside the project only: an agent that goes looking
 could still read another role's transcripts (pi sessions under
-`~/.build_wheel/sessions`, Claude Code and Codex history), and every
-compartment's prompts reach the same model provider. The runner also supports Anthropic Sandbox Runtime (`srt`) for
+`~/.build_wheel/sessions`, Claude Code and Codex history). Model providers and
+the AI tools and services agents call are trusted and see what they are sent. The runner also supports Anthropic Sandbox Runtime (`srt`) for
 restricted network access, but plans cannot select it yet. The runtime fails
 closed when the selected backend is unavailable. Linux's native backend is not
 wired into v1 yet, so a Linux run fails rather than silently restricting
