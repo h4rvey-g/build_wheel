@@ -145,7 +145,7 @@ activity with the reason. `status` reports a run whose runner process died as
 `prepare` and `resume` remain as aliases of `check` and `start`.
 
 `tui` is one screen: the run order on the left, details for the selected row
-on the right, and activity, newest first, at the bottom. `r` switches the left
+on the right, and activity by task at the bottom. `r` switches the left
 side between the run order and the roles: each role's working instances, paths,
 who it messages and hears from, the reviews it does or gets,
 the work it may send back, and its tasks. The `project` row
@@ -156,11 +156,25 @@ task takes, contact edges that may never deliver, paths two roles can write,
 roles that can read `.env`), the acceptance checks, and the brief. A task row
 shows its dependencies, inputs and outputs, permissions, inbox, last error or
 blocker, and prompt.
-Messages appear in the activity with the task that will read them, since a role
-reads its inbox only when its next task starts. The footer shows only the keys
-that work in the current state: `s` start or continue, `x` stop, `a` approve or
-`n` reject a proposed rerun, `e` edit the plan, `f` filter activity to the
-selected role. Starting, stopping, and deciding take two presses. Runner output goes to `.build_wheel/runner.log`. pi transcripts go
+
+**Activity** shows one collapsed row per task. Blockers, pending approvals and
+failures come first, then active work, then history. Each group is ordered by
+latest update. `Deciding` means the coordinator is handling an escalation;
+`Needs you` means a person has to act. A tool error alone doesn't fail a task.
+
+- Press `l` to focus Activity. Use ↑/↓ to select a row and preview its latest
+  events on the right. Long lines wrap in the preview.
+- `Space` expands or collapses a task's timeline, newest event first. It
+  includes tool calls, reviews, retries, coordinator decisions and messages
+  with the task that will read them. New events preserve your selection.
+- `f` filters to the highlighted actor or the role selected on the left.
+  Press `f` again to show all roles. `Esc` folds the timelines and returns
+  to the left pane.
+
+The footer shows the available actions: `s` start or continue, `x` stop,
+`a` approve or `n` reject a proposed rerun, `e` edit the plan. Starting,
+stopping, and deciding take two presses. Runner output goes to
+`.build_wheel/runner.log`. pi transcripts go
 to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
 Code and Codex transcripts go to their usual storage.
 

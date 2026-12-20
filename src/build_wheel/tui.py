@@ -14,6 +14,7 @@ from typing import Any
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, VerticalScroll
+from textual.events import DescendantBlur, DescendantFocus
 from textual.widgets import DataTable, Footer, Static, Tree
 
 from .activity import RunStore
@@ -24,6 +25,7 @@ from .plan import check_plan, load_plan, plan_path
 TASK_STYLE = {
     "done": ("✓", "green"),
     "running": ("●", "yellow"),
+    "deciding": ("→", "magenta"),
     "failed": ("✗", "red"),
     "blocked": ("⊘", "red"),
     "queued": ("○", "grey50"),
@@ -49,8 +51,19 @@ EVENTS = {
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
+    "agent_tool": ("›", "cyan", "{role} · tool: {detail}"),
+    "agent_text": ("·", "", "{role} · note: {detail}"),
+    "agent_error": ("!", "yellow", "{role} · error: {detail}"),
 }
-STEPS = {"agent_tool": ("›", "cyan"), "agent_text": ("“", ""), "agent_error": ("✗", "red")}  # what an agent does inside a task
+# A tool error isn't a task failure. Only lifecycle events change the task's headline.
+PHASES = {
+    "task_created": "Queued", "task_assigned": "Queued", "task_started": "Running",
+    "task_completed": "Done", "task_blocked": "Needs you", "task_failed": "Failed",
+    "decision_requested": "Deciding", "decision_retry": "Retry queued",
+    "decision_failed": "Failed", "decision_stopped": "Stopped", "task_superseded": "Superseded",
+    "rerun": "Rerun", "rerun_rejected": "Kept",
+}
+ATTENTION_EVENTS = {"task_blocked", "task_failed", "decision_failed", "decision_stopped"}
 CONFIRM_SECONDS = 3
 ACTIVITY_LINES = 200
 
@@ -58,7 +71,7 @@ ACTIVITY_LINES = 200
 @dataclass
 class TaskView:
     task: Task
-    status: str  # done | running | failed | blocked | queued
+    status: str  # done | running | deciding | failed | blocked | queued
     starts: list[float] = field(default_factory=list)
     ended: float | None = None
     error: str = ""
@@ -138,7 +151,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
     lifecycle: dict[str, list[dict[str, Any]]] = {}
     reviews: dict[str, list[str]] = {}
     for event in events:
-        if event.get("event") in ("task_started", "task_completed", "task_failed", "task_blocked"):
+        if event.get("event") in PHASES:
             lifecycle.setdefault(event.get("task"), []).append(event)
         if event.get("event") == "task_started":
             reviews[event.get("task")] = []  # rounds count per run of the task
@@ -152,7 +165,9 @@ def load_view(root: Path, now: float | None = None) -> RunView:
             task_status = "done"
         elif last == "task_started" and view.status == "running":
             task_status = "running"
-        elif last == "task_failed":
+        elif last == "decision_requested" and view.status == "running":
+            task_status = "deciding"
+        elif last in ("task_failed", "decision_failed", "decision_stopped"):
             task_status = "failed"
         elif last == "task_blocked":
             task_status = "blocked"
@@ -163,8 +178,8 @@ def load_view(root: Path, now: float | None = None) -> RunView:
                 task,
                 task_status,
                 starts=[event["time"] for event in mine if event["event"] == "task_started"],
-                ended=mine[-1]["time"] if last in ("task_completed", "task_failed", "task_blocked") else None,
-                error=next((event.get("detail", "") for event in reversed(mine) if event["event"] in ("task_failed", "task_blocked")), ""),
+                ended=mine[-1]["time"] if mine and task_status in ("done", "failed", "blocked") else None,
+                error=next((event.get("detail", "") for event in reversed(mine) if event["event"] in ATTENTION_EVENTS), ""),
                 dynamic=task.id not in static_ids,
                 instance=next((event.get("instance") for event in reversed(mine) if event["event"] == "task_started"), None),
                 reviews=reviews.get(task.id, []),
@@ -234,6 +249,8 @@ def render_header(view: RunView) -> Text:
         for item in view.tasks:
             if item.status == "running":
                 text.append(f"   ● {item.task.id} · {_worker(item)} · {_duration(view.now - item.starts[-1])}", "yellow")
+            elif item.status == "deciding":
+                text.append(f"   → coordinator assessing {item.task.id}", "magenta")
             elif item.status == "blocked":
                 text.append(f"   ⊘ {item.task.id} needs: {item.error}", "red")
         finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
@@ -457,84 +474,139 @@ def render_task(view: RunView, task_id: str) -> Text:
 
 @dataclass
 class ActivityEntry:
-    key: int  # the event's place in the activity log, stable while the log grows
+    key: str | int  # task id for a group, log index for a single event
     line: Text
-    role: str | None = None
-    steps: list[tuple[int, Text]] = field(default_factory=list)  # the agents' steps in this run of the task, newest first
-    live: bool = False  # the current run of a running task
+    steps: list[int] = field(default_factory=list)  # log indices, newest first; render details only on demand
+    attention: bool = False
+    live: bool = False
 
 
-def _stamped(moment: float, symbol: str, color: str, line: Text, clock: str = "%H:%M ") -> Text:
-    text = Text(time.strftime(clock, time.localtime(moment)), "dim")
+def _stamped(event: dict, symbol: str, color: str, line: Text) -> Text:
+    text = Text(time.strftime("%H:%M:%S  ", time.localtime(event.get("time", 0))), "dim")
     text.append(f"{symbol} ", color)
     return text.append_text(line)
 
 
-def activity_entries(view: RunView, role: str | None = None) -> list[ActivityEntry]:
-    """The activity, newest first. A task's start holds the steps its agents took until its next start."""
-    started: dict[str, float] = {}
-    entries: list[ActivityEntry] = []
-    groups: dict[str, ActivityEntry] = {}  # task id -> the entry its steps go under
-    for index, event in enumerate(view.events):
-        kind = event.get("event", "")
-        task = event.get("task")
-        if kind in STEPS:
-            group = groups.get(task)
-            if group is None:
-                if role and event.get("role") != role:
-                    continue
-                # the coordinator's assignments and decisions run without a task_started
-                # shortcut: all their runs for one task id share this entry; split them if that gets confusing
-                line = Text(f"{event.get('role')} working on {task}", "")
-                group = groups[task] = ActivityEntry(index, _stamped(event.get("time", 0), "▶", "yellow", line), event.get("role"))
-                entries.append(group)
-            symbol, color = STEPS[kind]
-            step = Text(f"{event.get('role')}: " if event.get("role") != group.role else "", "dim")
-            step.append(event.get("detail", ""), "red" if kind == "agent_error" else "")
-            group.steps.insert(0, (index, _stamped(event.get("time", 0), symbol, color, step, "%H:%M:%S ")))
-            continue
-        if kind == "task_started":
-            started[task] = event.get("time", 0)
-            groups.pop(task, None)  # later steps belong to this run, shown or not
-        if role and role not in (event.get("role"), event.get("recipient")):
-            continue
-        if kind == "message_sent":
-            symbol, color = "✉", "blue"
-            line = Text(f"{event.get('role')} → {event['recipient']}: ", "blue")
-            line.append(event.get("body", ""))
-            where = _reader(view, event["recipient"], sent_at=event.get("time", 0))
-            line.append(f"  (read at {where})" if where else "  (never read)", "dim")
+def _event_line(view: RunView, event: dict) -> Text:
+    kind = event.get("event", "")
+    if kind == "message_sent":
+        recipient = event["recipient"]
+        line = Text(f"{event.get('role')} → {recipient}: ", "blue")
+        line.append(event.get("body", ""))
+        where = _reader(view, recipient, sent_at=event.get("time", 0))
+        line.append(f"  (read at {where})" if where else "  (no reader)", "dim")
+        return _stamped(event, "✉", "blue", line)
+    symbol, color, template = EVENTS.get(kind, ("·", "", kind))
+    fields = {key: event.get(key) or "" for key in ("role", "task", "detail")}
+    if kind == "task_failed" and fields["detail"].startswith("escalated: "):
+        symbol, color, template = "↗", "magenta", "{role} · {detail}"
+    return _stamped(event, symbol, color, Text(template.format(**fields), color if color in ("red", "yellow") else ""))
+
+
+def _task_activity(view: RunView, task: str, indices: list[int], item: TaskView | None, width: int) -> ActivityEntry:
+    events = [view.events[i] for i in indices]
+    last = events[-1]
+    phase = next((e for e in reversed(events) if e.get("event") in PHASES), last)
+    kind = phase.get("event", "")
+    label = PHASES.get(kind, "Activity")
+    symbol, color, _ = EVENTS.get(kind, ("·", "cyan", ""))
+    actor = last.get("role") or "—"
+    detail = last.get("detail", "")
+    live = view.status == "running" and kind in ("task_started", "decision_requested")
+    if kind in ("task_started", "decision_requested") and not live:
+        label, symbol, color = "Interrupted", "■", "dim"
+    elif kind == "task_started":
+        if item and item.task.review and actor == item.task.review.by:
+            label, symbol, color = "Reviewing", "⟲", "magenta"
         else:
-            symbol, color, template = EVENTS.get(kind, ("·", "", kind))
-            fields = {key: event.get(key) or "" for key in ("role", "task", "detail")}
-            line = Text(template.format(**fields), "red" if color == "red" else "")
-            if kind == "task_completed" and event.get("task") in started:
-                line.append(f"  {_duration(event['time'] - started[event['task']])}", "dim")
-        entry = ActivityEntry(index, _stamped(event.get("time", 0), symbol, color, line), event.get("role"))
-        if kind == "task_started":
-            groups[task] = entry
-        entries.append(entry)
-    running = {item.task.id for item in view.tasks if item.status == "running"}
-    for task, group in groups.items():
-        group.live = task in running
-    for entry in entries:
-        if entry.steps:
-            entry.line.append(f"  {len(entry.steps)} step{'s' * (len(entry.steps) != 1)}", "dim")
-    return entries[::-1][:ACTIVITY_LINES]
+            symbol = "●"
+        if actor == phase.get("role") and phase.get("instance"):
+            actor += f"#{phase['instance']}"
+        if last is phase:
+            detail = "Waiting for output"
+        elif last["event"] == "agent_error":
+            detail = "Tool error: " + detail
+    elif kind == "decision_requested" and last is phase:
+        detail = next((e.get("detail", "") for e in reversed(events) if e["event"] == "task_failed"), "")
+        detail = detail.removeprefix("escalated: ")
+    elif kind == "task_blocked" and view.proposal and task == view.proposal.get("gate"):
+        label, symbol, color = "Approval", "?", "yellow"
+    elif kind == "task_completed":
+        start = next((e for e in reversed(events) if e["event"] == "task_started"), None)
+        detail = _duration(phase["time"] - start["time"]) if start else ""
+    elif kind == "message_sent":
+        label, symbol, color = "Message", "✉", "blue"
+    elif kind == "review_round":
+        label = "Review"
+    elif task == "assign" and kind.startswith("agent_"):
+        label = "Assignment"
+    elif kind == "marker_rejected":
+        label = "Rejected"
+    if last.get("event") == "message_sent":
+        detail = f"→ {last['recipient']}: {last['body']}"
+    elif last.get("event") == "agent_text" and detail.startswith("BUILD_WHEEL_"):
+        detail = "Reporting result"
+    if item and item.status == "queued" and kind == "task_completed":
+        label, symbol, color, detail = "Queued", "○", "dim", "Previous result superseded"
+    attention = kind in ATTENTION_EVENTS
+    line = Text(f"{label:<13}", color)
+    for value, size, style in ((task, min(18, width // 6), "bold"), (actor, min(15, width // 7), "cyan")):
+        column = Text(value, style)
+        column.truncate(size, overflow="ellipsis", pad=True)
+        line.append_text(column).append("  ")
+    line.append(" ".join(detail.split()), "red" if attention else "")
+    counts = []
+    for prefix, noun in (("task_started", "attempt"), ("agent_", "step"), ("message_sent", "message")):
+        count = sum(e.get("event", "").startswith(prefix) for e in events)
+        if count > (1 if noun == "attempt" else 0):
+            counts.append(f"{count} {noun}{'s' if count != 1 else ''}")
+    if counts:
+        line.append((" · " if detail else "") + " · ".join(counts), "dim")
+    return ActivityEntry(task, _stamped(last, symbol, color, line), indices[::-1], attention, live)
 
 
-class ActivityTree(Tree[int]):
-    """The activity log; space or a click folds a task open to its agents' steps."""
+def activity_entries(view: RunView, role: str | None = None, width: int = 120) -> list[ActivityEntry]:
+    """One row per task, with unresolved problems and live work before recent history."""
+    tasks = {item.task.id: item for item in view.tasks}
+    groups: dict[str, list[int]] = {}
+    entries = []
+    for index, event in enumerate(view.events):
+        task = event.get("task")
+        # The coordinator's CLI logs its decision under a synthetic task id.
+        if task and event.get("role") == "coordinator" and task not in tasks and task.startswith("decide-"):
+            task = task.removeprefix("decide-")
+        if role and role not in (event.get("role"), event.get("recipient")):
+            # The worker needs the outcome of its escalation even when the coordinator wrote the event.
+            decision = event.get("event", "").startswith("decision_") and task in tasks and tasks[task].task.role == role
+            handoff = role == "coordinator" and event.get("event") == "task_blocked" and task in groups
+            if not (decision or handoff):
+                continue
+        if not task:
+            entries.append(ActivityEntry(index, _event_line(view, event), attention=event.get("event") == "deadlock"))
+            continue
+        groups.setdefault(task, []).append(index)
+    for task, indices in groups.items():
+        entries.append(_task_activity(view, task, indices, tasks.get(task), width))
+    entries.sort(key=lambda e: (e.attention, e.live, e.steps[0] if e.steps else e.key), reverse=True)
+    return entries[:ACTIVITY_LINES]
+
+
+class ActivityTree(Tree[str | int]):
+    """One line per task; the detail pane shows the full highlighted event."""
 
     ICON_NODE, ICON_NODE_EXPANDED = "▸ ", "▾ "
 
     def render_label(self, node, base_style, style) -> Text:
         label = super().render_label(node, base_style, style)
-        return label if node.allow_expand else Text("  ") + label  # keeps the times in one column
+        if node.parent == self.root and not node.allow_expand:
+            label = Text("  ") + label
+        indent = self.guide_depth if node.parent != self.root else 0
+        label.truncate(max(1, self.size.width - indent - 2), overflow="ellipsis")
+        return label
 
 
 def initial_selection(view: RunView) -> str:
-    for status in ("running", "blocked", "failed"):
+    for status in ("running", "deciding", "blocked", "failed"):
         found = next((item.task.id for item in view.tasks if item.status == status), None)
         if found:
             return found
@@ -548,8 +620,8 @@ class BuildWheelApp(App[None]):
     #main { height: 1fr; }
     #tasks { width: auto; max-width: 50%; height: 1fr; }
     #detail { width: 1fr; padding: 0 1; }
-    #activity { height: auto; max-height: 12; padding: 0 1; }
-    #activity:focus { max-height: 60%; }
+    #activity { height: auto; max-height: 10; padding: 0 1; border-subtitle-color: $text-muted; }
+    #activity:focus { max-height: 50%; border: round $accent; }
     #tasks, #detail, #activity {
         border: round $primary-darken-1;
         border-title-color: $accent;
@@ -567,7 +639,10 @@ class BuildWheelApp(App[None]):
         ("r", "show_roles", "Roles"),
         ("r", "show_tasks", "Run order"),
         ("e", "edit", "Edit plan"),
-        ("f", "filter", "Filter to this role"),
+        ("l", "activity", "Activity"),
+        ("escape", "back", "Back to tasks"),
+        ("f", "filter", "Filter role"),
+        ("f", "clear_filter", "All roles"),
         ("q", "leave", "Quit"),
         ("q", "leave_running", "Quit (run keeps going)"),
     ]
@@ -579,11 +654,11 @@ class BuildWheelApp(App[None]):
         self.selected = initial_selection(self.view)
         running = _running(self.view)
         self.follow = running is not None and self.selected == running.task.id
-        self.filtering = False
+        self.activity_role: str | None = None
         self.roles_page = False
         self._armed: tuple[str, float] | None = None
         self._row_keys: list[str] = []
-        self._activity: list[tuple] | None = None  # what the activity tree shows, to rebuild it only on change
+        self._activity: list[ActivityEntry] = []
 
     def compose(self) -> ComposeResult:
         yield Static(id="status")
@@ -594,7 +669,9 @@ class BuildWheelApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one(ActivityTree).show_root = False
+        activity = self.query_one(ActivityTree)
+        activity.show_root = False
+        activity.border_subtitle = "l focus · Space timeline"
         table = self.query_one(DataTable)
         table.border_title = "Run order"
         # role goes last: it's the column to lose when the list is clipped, and the detail pane repeats it
@@ -630,53 +707,122 @@ class BuildWheelApp(App[None]):
         self.refresh_bindings()
 
     def _render_selection(self) -> None:
-        is_task = any(item.task.id == self.selected for item in self.view.tasks)
-        is_role = self.selected.startswith(ROLE_KEY) and self.view.plan is not None
+        self._render_activity(self.query_one(ActivityTree), self.activity_role)
+        self._render_detail()
+
+    def _activity_indices(self, key: str | int | None) -> list[int]:
+        if isinstance(key, int):
+            return [key]
+        return next((row.steps for row in self._activity if row.key == key), [])
+
+    def _selected_role(self) -> str | None:
+        if isinstance(self.focused, ActivityTree) and self.focused.cursor_node:
+            indices = self._activity_indices(self.focused.cursor_node.data)
+            return self.view.events[indices[0]].get("role") if indices else None
+        if self.selected.startswith(ROLE_KEY):
+            return self.selected.removeprefix(ROLE_KEY)
+        return next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None)
+
+    def _render_detail(self) -> None:
+        tree = self.query_one(ActivityTree)
         detail = self.query_one("#detail")
-        detail.border_title = "Task" if is_task else "Role" if is_role else "Project"
-        if is_task:
-            body = render_task(self.view, self.selected)
-        elif is_role:
+        cursor = tree.cursor_node
+        if tree.has_focus and cursor and cursor.data is not None:
+            group = isinstance(cursor.data, str)
+            task = cursor.data if group else cursor.parent.data
+            detail.border_title = "Latest activity" if group else "Event"
+            body = Text()
+            if task:
+                body.append(f"{task}\n\n", "bold")
+            for index in self._activity_indices(cursor.data)[:3]:
+                body.append_text(_event_line(self.view, self.view.events[index])).append("\n\n")
+        elif self.selected.startswith(ROLE_KEY) and self.view.plan:
+            detail.border_title = "Role"
             body = render_role(self.view, self.selected.removeprefix(ROLE_KEY))
+        elif any(item.task.id == self.selected for item in self.view.tasks):
+            detail.border_title = "Task"
+            body = render_task(self.view, self.selected)
         else:
+            detail.border_title = "Project"
             body = render_project(self.view)
         self.query_one("#detail-body", Static).update(body)
-        selected_role = self.selected.removeprefix(ROLE_KEY) if is_role else next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None)
-        role = selected_role if self.filtering else None
-        activity = self.query_one(ActivityTree)
-        activity.border_title = (f"Activity · {role} only (f: show all)" if role else "Activity · newest first") + " · space folds"
-        self._render_activity(activity, role)
+
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
+        if event.control.has_focus:
+            self.query_one("#detail").scroll_home(animate=False)
+            self._render_detail()
+            self.refresh_bindings()
+
+    def on_descendant_focus(self, event: DescendantFocus) -> None:
+        if isinstance(event.widget, ActivityTree):
+            event.widget.border_subtitle = "↑↓ select · Space timeline · Esc back"
+            self.query_one("#detail").scroll_home(animate=False)
+            self._render_detail()
+            self.refresh_bindings()
+
+    def on_descendant_blur(self, event: DescendantBlur) -> None:
+        if isinstance(event.widget, ActivityTree) and self.is_mounted:
+            event.widget.border_subtitle = "l focus · Space timeline"
+            self._render_detail()
+            self.refresh_bindings()
 
     def _render_activity(self, tree: ActivityTree, role: str | None) -> None:
-        """Rebuild the tree when its content changed, keeping what the person folded open and the cursor."""
-        entries = activity_entries(self.view, role)
-        shown = [(entry.key, entry.line, entry.steps) for entry in entries] or [(None, self.view.status, [])]
-        if shown == self._activity:
+        """Keep the user's place while reading. Otherwise follow the top of the overview."""
+        entries = activity_entries(self.view, role, self.size.width)
+        title = ["Activity", f"{role} only" if role else "by task"]
+        if attention := sum(e.attention for e in entries):
+            title.append(f"Attention: {attention}")
+        if live := sum(e.live for e in entries):
+            title.append(f"Active: {live}")
+        tree.border_title = " · ".join(title)
+        if not entries:
+            hint = "No activity for this role · f shows all" if role else "No activity yet."
+            if not role and self.view.status == "not started":
+                hint = "Nothing yet. Press s to start the run."
+            entries = [ActivityEntry(-1, Text(hint, "dim"))]
+        if entries == self._activity:
             return
-        had_steps = {key for key, _, steps in self._activity or () if steps}
+        self._activity = entries
         expanded = {node.data for node in tree.root.children if node.is_expanded}
-        cursor = tree.cursor_node.data if tree.cursor_node else None
+        cursor = tree.cursor_node.data if tree.has_focus and tree.cursor_node else None
+        tree.move_cursor(None)
         tree.clear()
         nodes = {}
         for entry in entries:
             if not entry.steps:
-                nodes[entry.key] = tree.root.add_leaf(entry.line, entry.key)
+                nodes[entry.key] = tree.root.add_leaf(entry.line, entry.key if entry.key != -1 else None)
                 continue
-            # a running task opens by itself when its first step arrives; after that the person decides
-            group = nodes[entry.key] = tree.root.add(entry.line, entry.key, expand=entry.key in expanded or (entry.live and entry.key not in had_steps))
-            for key, step in entry.steps:
-                nodes[key] = group.add_leaf(step, key)
-        if not entries:
-            tree.root.add_leaf(Text("Nothing yet. Press s to start the run." if self.view.status == "not started" else "No activity yet.", "dim"))
-        if cursor in nodes:
-            tree.call_after_refresh(tree.move_cursor, nodes[cursor])
-        self._activity = shown
+            group = nodes[entry.key] = tree.root.add(entry.line, entry.key, expand=entry.key in expanded)
+            if group.is_expanded:
+                self._add_timeline(group, entry.steps)
+                nodes.update((child.data, child) for child in group.children)
+        tree.call_after_refresh(tree.move_cursor, nodes.get(cursor, tree.root.children[0]))
+
+    def _add_timeline(self, node, indices: list[int]) -> None:
+        for index in indices:
+            node.add_leaf(_event_line(self.view, self.view.events[index]), index)
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded) -> None:
+        if not event.node.children and isinstance(event.node.data, str):
+            self._add_timeline(event.node, self._activity_indices(event.node.data))
+
+    def action_activity(self) -> None:
+        self.query_one(ActivityTree).focus()
+
+    def action_back(self) -> None:
+        tree = self.query_one(ActivityTree)
+        tree.move_cursor(tree.root.children[0])
+        for group in tree.root.children:
+            if group.is_expanded:
+                group.collapse()
+        self.query_one(DataTable).focus()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         self.selected = event.row_key.value
         running = _running(self.view)
         self.follow = running is not None and self.selected == running.task.id
-        self._render_selection()
+        self._render_detail()
+        self.refresh_bindings()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Textual 8: True shows the key, None greys it out, False hides it."""
@@ -695,7 +841,10 @@ class BuildWheelApp(App[None]):
             "show_roles": not self.roles_page and self.view.plan is not None,
             "show_tasks": self.roles_page,
             "edit": not running and plan_path(self.root).exists(),
-            "filter": bool(self.view.events),
+            "filter": bool(self.view.events) and not self.activity_role and self._selected_role() is not None,
+            "clear_filter": self.activity_role is not None,
+            "activity": bool(self.view.events) and not isinstance(self.focused, ActivityTree),
+            "back": isinstance(self.focused, ActivityTree),
             "leave": not running,
             "leave_running": running,
         }.get(action, True)
@@ -766,8 +915,14 @@ class BuildWheelApp(App[None]):
         self.refresh_view()
 
     def action_filter(self) -> None:
-        self.filtering = not self.filtering
+        self.activity_role = self._selected_role()
         self._render_selection()
+        self.refresh_bindings()
+
+    def action_clear_filter(self) -> None:
+        self.activity_role = None
+        self._render_selection()
+        self.refresh_bindings()
 
     def action_leave(self) -> None:
         self.exit()
