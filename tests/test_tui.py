@@ -10,7 +10,10 @@ from build_wheel.models import Plan
 from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
 from textual.screen import ModalScreen
 
-from build_wheel.tui import BuildWheelApp, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
+from build_wheel.tui import BuildWheelApp, _pi_models, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
+
+# the user's own ~/.build_wheel/models.json stays out of the tests
+mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
 
 
 def make_project(root: Path, state=None, events=(), plan=True) -> None:
@@ -350,27 +353,52 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("r")
                     self.assertEqual(app.query_one("#tasks").border_title, "Run order")
 
-    async def test_m_sets_the_selected_roles_model_and_thinking_level_during_the_run(self):
-        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+    async def test_m_puts_a_role_on_a_model_type_or_its_own_model_and_sets_each_types_model(self):
+        listed = [("anthropic/claude-opus-5-5", "1M context · thinking"), ("openai/gpt-6.3-astra", "500K context · thinking")]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            runner(alive=True),
+            mock.patch("build_wheel.tui.pi_models", return_value=listed),
+            mock.patch("build_wheel.plan.models_path", return_value=Path(directory) / "home" / "models.json"),
+        ):
+            _pi_models.cache_clear()
             root = Path(directory)
             make_project(root, **RUNNING)
             app = BuildWheelApp(root)
             async with app.run_test(size=(120, 40)) as pilot:
-                await pilot.press("r", "down")  # coordinator
+                await pilot.press("r", "down")  # coordinator, on smart
                 self.assertTrue(app.check_action("runtime", ()))
                 await pilot.press("m")
-                self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · pi")
+                self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · model")
                 app.refresh_view()  # the timer keeps firing under the dialog
-                await pilot.press("o", "p", "u", "s", "x", "backspace", "tab", "down", "down", "down", "down")
                 self.assertFalse(app.check_action("stop", ()))  # keys in the dialog never reach the run
-                await pilot.press("enter")
-                self.assertEqual(load_plan(plan_path(root)).role_runtime, {"coordinator": {"model": "opus", "thinking": "medium"}})
-                self.assertIn("pi · opus · thinking medium", str(app.query_one("#detail-body").render()))
-                self.assertFalse((root / ".build_wheel" / "stop.request").exists())
+                await pilot.press("down", "enter")
+                self.assertEqual(load_plan(plan_path(root)).roles["coordinator"].tier, "fast")
+                self.assertIn("pi · fast · default model", str(app.query_one("#detail-body").render()))
+                # a model of its own: filter pi's list, pick, then a thinking level
+                await pilot.press("m", "down", "down", "enter")
+                self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · own model · pi")
+                await pilot.press("o", "p", "u", "s", "enter", "enter", "down", "down", "down", "down", "enter")
+                self.assertEqual(load_plan(plan_path(root)).role_runtime, {"coordinator": {"model": "anthropic/claude-opus-5-5", "thinking": "medium"}})
+                self.assertIn("pi · own model · anthropic/claude-opus-5-5 · thinking medium", str(app.query_one("#detail-body").render()))
                 await pilot.press("m", "escape")
-                self.assertIn("thinking medium", str(app.query_one("#detail-body").render()))
-                await pilot.press("r", "up", "up")  # project row: no role
-                self.assertFalse(app.check_action("runtime", ()))
+                self.assertIn("own model", str(app.query_one("#detail-body").render()))
+                await pilot.press("m", "up", "up", "up", "enter")  # back on a type, its own model gives way
+                self.assertEqual((load_plan(plan_path(root)).roles["coordinator"].tier, load_plan(plan_path(root)).role_runtime), ("smart", {}))
+                # the project row sets what each type runs on, for every project by default
+                await pilot.press("r", "up", "up")
+                self.assertTrue(app.check_action("runtime", ()))
+                await pilot.press("m")
+                self.assertEqual(app.screen.query_one("#runtime").border_title, "Model types")
+                await pilot.press("enter", "a", "s", "t", "r", "a", "enter", "enter", "end", "enter", "enter")
+                models = json.loads((Path(directory) / "home" / "models.json").read_text())
+                self.assertEqual(models, {"smart": {"model": "openai/gpt-6.3-astra", "thinking": "max"}})
+                self.assertIn("openai/gpt-6.3-astra", str(app.screen.query_one("OptionList").get_option_at_index(0).prompt))
+                # this project only: a typed id pi doesn't list, saved in the plan
+                await pilot.press("down", "enter", "m", "y", "/", "x", "enter", "enter", "enter", "down", "enter")
+                self.assertEqual(load_plan(plan_path(root)).tiers, {"fast": {"model": "my/x"}})
+                await pilot.press("escape")
+                self.assertFalse((root / ".build_wheel" / "stop.request").exists())
 
     async def test_t_opens_the_blocked_agents_session_in_a_rex_pane_or_else_asks_for_a_reply(self):
         blocked = dict(

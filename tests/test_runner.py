@@ -19,6 +19,7 @@ from build_wheel.runner import (
     parse_blocked,
     parse_messages,
     parse_task_requests,
+    pi_models,
     prompt_for,
     run_until_idle,
     seatbelt_profile,
@@ -283,6 +284,20 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(run_until_idle(chatty, Path(directory), {}, idle_timeout=1.0), (0, "1\n2\n3\n4\n", ""))
             silent = ["sh", "-c", "echo started; sleep 30"]
             self.assertEqual(run_until_idle(silent, Path(directory), {}, idle_timeout=0.5), (None, "started\n", ""))
+
+    def test_pi_models_lists_provider_ids_from_pi_and_nothing_when_pi_fails(self):
+        listing = (
+            "provider      model                       context  max-out  thinking  images\n"
+            "anthropic     claude-opus-5-5             1M       128K     yes       yes\n"
+            "china_models  deepseek/deepseek-v4-flash  1M       65.5K    no        no\n"
+        )
+        with patch("build_wheel.runner.subprocess.run", return_value=subprocess.CompletedProcess([], 0, listing, "")):
+            self.assertEqual(
+                pi_models(),
+                [("anthropic/claude-opus-5-5", "1M context · thinking"), ("china_models/deepseek/deepseek-v4-flash", "1M context")],
+            )
+        with patch("build_wheel.runner.subprocess.run", side_effect=FileNotFoundError("pi")):
+            self.assertEqual(pi_models(), [])
 
     def test_scratch_of_a_finished_run_goes_and_its_transcripts_stay(self):
         with tempfile.TemporaryDirectory() as directory, patch("build_wheel.runner.Path.home", return_value=Path(directory)):

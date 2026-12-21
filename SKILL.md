@@ -39,13 +39,20 @@ the questions to the user are only about what the secret contains.
    trusted, so leave them out of the questions. Leave routine implementation
    choices to the agents.
 3. Split the work as described under Splitting work, then propose one combined
-   plan: brief, acceptance checks, default coding CLI/model, any role that
-   needs another CLI, model, or thinking level (`runtime.overrides.<role>`:
-   `cli`, `model`, `thinking`), any cap on how many tasks run at once
-   (`runtime.parallel`, no limit by default), roles, tasks with their interfaces,
-   dependencies, and contact edges.
-4. Show every role's prompt, paths, and contacts, every task's inputs and
-   outputs, and name the core roles. Point out where each prompt carries the
+   plan: brief, acceptance checks, default coding CLI, each role's model type,
+   any role that needs another CLI (`runtime.overrides.<role>.cli`), any cap
+   on how many tasks run at once (`runtime.parallel`, no limit by default),
+   roles, tasks with their interfaces, dependencies, and contact edges.
+   Give every role a model type in its `"tier"`: `smart` for roles that plan,
+   decide, or do important or hard work (the coordinator, study or system
+   design, difficult analysis); `fast` for routine work (fetching, converting,
+   assembling, mechanical edits); `alternative` for roles that review or
+   verify others' work, so a model of another vendor and style checks it. The
+   user picks the concrete models per type in the TUI; write a concrete model
+   (`runtime.overrides.<role>`: `model`, `thinking`) only when the user asks
+   for one.
+4. Show every role's prompt, model type, paths, and contacts, every task's
+   inputs and outputs, and name the core roles. Point out where each prompt carries the
    confidentiality task, as described under Confidentiality in the prompts.
 5. Ask the user to approve the plan. Start agents only after approval.
 

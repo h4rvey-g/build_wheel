@@ -6,6 +6,7 @@ import unittest
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from build_wheel.activity import RunStore
 from build_wheel.graph import MessageStore, RunEngine, _fingerprint
@@ -18,6 +19,9 @@ from build_wheel.runner import (
     AgentResult,
     FakeRunner,
 )
+
+# the user's own ~/.build_wheel/models.json stays out of the tests
+mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
 
 
 def read_events(root: Path) -> list[dict]:
@@ -89,6 +93,16 @@ class GraphTests(unittest.TestCase):
             runner = Switching()
             RunEngine(root, plan, runner, "run1").run()
         self.assertEqual([(item.model, item.thinking) for item in runner.requests], [(None, None), ("opus", "high")])
+
+    def test_an_agent_runs_on_its_roles_model_type_as_chosen_for_every_project(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("build_wheel.plan.models_path", return_value=Path(directory) / "models.json"):
+            root = Path(directory)
+            (root / "models.json").write_text(json.dumps({"fast": {"model": "openai/mini", "thinking": "low"}}))
+            plan = self.make_plan()
+            save_plan(plan_path(root), plan)
+            runner = FakeRunner()
+            RunEngine(root, plan, runner, "run1").run()
+        self.assertEqual({(item.role_name, item.model, item.thinking) for item in runner.requests}, {("qa", None, None), ("integrator", "openai/mini", "low")})  # alternative: not chosen
 
     def test_run_order_matches_the_engine_schedule(self):
         data = template_plan()

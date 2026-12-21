@@ -12,6 +12,9 @@ from unittest import mock
 from build_wheel.activity import RunStore
 from build_wheel.cli import main
 
+# the user's own ~/.build_wheel/models.json stays out of the tests
+mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
+
 
 def make_checked_project(root: Path, tasks=()) -> None:
     if not (root / ".build_wheel" / "plan.json").exists():

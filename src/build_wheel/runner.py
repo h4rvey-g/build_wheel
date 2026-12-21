@@ -586,6 +586,20 @@ THINKING = {
 }
 
 
+def pi_models() -> list[tuple[str, str]]:
+    """(provider/id, what it offers) for each model pi can use, from `pi --list-models`; empty when pi can't say."""
+    try:
+        output = subprocess.run(["pi", "--list-models"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    models = []
+    for line in output.splitlines():
+        fields = line.split()  # provider, model, context, max-out, thinking, images
+        if len(fields) >= 5 and fields[:2] != ["provider", "model"]:
+            models.append((f"{fields[0]}/{fields[1]}", f"{fields[2]} context" + (" · thinking" if fields[4] == "yes" else "")))
+    return models
+
+
 class SubprocessRunner:
     """Run an installed coding CLI through Anthropic Sandbox Runtime."""
 

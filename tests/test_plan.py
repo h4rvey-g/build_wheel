@@ -2,16 +2,23 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from build_wheel.models import Plan, PlanError
 from build_wheel.plan import (
     check_plan,
+    load_models,
     load_plan,
     plan_path,
     save_plan,
     set_role_runtime,
+    set_role_tier,
+    set_tier_model,
     template_plan,
 )
+
+# the user's own ~/.build_wheel/models.json stays out of the tests
+mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
 
 
 class PlanTests(unittest.TestCase):
@@ -192,6 +199,82 @@ class PlanTests(unittest.TestCase):
             errors = [message for level, message in check_plan(Plan.from_dict(data), root) if level == "error"]
         self.assertIn("qa: claude takes no thinking level 'off'; use one of low, medium, high, xhigh, max", errors)
         self.assertIn("integrator: aider takes no thinking level 'high'", errors)
+
+    def test_a_role_runs_on_its_model_type_unless_it_has_a_model_of_its_own(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        self.assertEqual({name: role["tier"] for name, role in data["roles"].items()}, {"coordinator": "smart", "integrator": "fast", "qa": "alternative"})
+        mine = {"smart": {"model": "openai/gpt", "thinking": "xhigh"}, "alternative": {"model": "anthropic/opus"}}
+        plan = Plan.from_dict(data)
+        self.assertEqual(plan.runtime_for("coordinator", mine), {"cli": "pi", "model": "openai/gpt", "thinking": "xhigh"})
+        self.assertEqual(plan.runtime_for("integrator", mine), {"cli": "pi", "model": None, "thinking": None})  # fast not chosen
+        data["runtime"].update(
+            model="base",
+            tiers={"smart": {"model": "google/gemini"}},  # this plan's choice replaces the user's as a whole
+            overrides={"qa": {"model": "own/model"}, "integrator": {"cli": "claude"}},
+        )
+        plan = Plan.from_dict(data)
+        self.assertEqual(plan.runtime_for("coordinator", mine), {"cli": "pi", "model": "google/gemini", "thinking": None})
+        self.assertEqual(plan.runtime_for("qa", mine), {"cli": "pi", "model": "own/model", "thinking": None})
+        self.assertEqual(plan.runtime_for("integrator", {"fast": {"model": "openai/mini"}}), {"cli": "claude", "model": "base", "thinking": None})
+        self.assertEqual(Plan.from_dict(plan.to_dict()), plan)
+        for bad in ({"roles": {"qa": "clever"}}, {"tiers": {"cheap": {}}}, {"tiers": {"fast": {"model": 3}}}):
+            broken = copy.deepcopy(data)
+            if "roles" in bad:
+                broken["roles"]["qa"]["tier"] = bad["roles"]["qa"]
+            else:
+                broken["runtime"]["tiers"] = bad["tiers"]
+            with self.assertRaises(PlanError):
+                Plan.from_dict(broken)
+
+    def test_model_types_are_chosen_for_every_project_or_one_and_checked(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["runtime"]["overrides"] = {"qa": {"cli": "claude", "model": "opus"}}
+        with tempfile.TemporaryDirectory() as directory, mock.patch("build_wheel.plan.models_path", return_value=Path(directory) / "home" / "models.json"):
+            root = Path(directory)
+            save_plan(plan_path(root), Plan.from_dict(data))
+            set_tier_model(None, "smart", "openai/gpt", "xhigh")
+            set_tier_model(None, "alternative", "openai/mini", None)
+            set_tier_model(root, "fast", "google/flash", None)
+            self.assertEqual(load_models(), {"smart": {"model": "openai/gpt", "thinking": "xhigh"}, "alternative": {"model": "openai/mini"}})
+            self.assertEqual(load_plan(plan_path(root)).tiers, {"fast": {"model": "google/flash"}})
+            set_role_tier(root, "qa", "fast")
+            plan = load_plan(plan_path(root))
+            self.assertEqual((plan.roles["qa"].tier, plan.role_runtime), ("fast", {"qa": {"cli": "claude"}}))  # its own model gives way
+            findings = check_plan(plan, root)
+            set_tier_model(root, "fast", None, None)
+            self.assertNotIn("tiers", load_plan(plan_path(root)).to_dict()["runtime"])
+            models_path_file = Path(directory) / "home" / "models.json"
+            models_path_file.write_text('{"smart": {"thinking": "lots"}}')
+            errors = [message for level, message in check_plan(plan, root) if level == "error"]
+            models_path_file.write_text("{")
+            broken = [message for level, message in check_plan(plan, root) if level == "error"]
+        notes = [message for level, message in findings if level == "note" and message.startswith("model types")]
+        self.assertEqual(
+            notes,
+            [
+                (
+                    "model types, chosen with m on the project row: smart openai/gpt · thinking xhigh: coordinator; "
+                    "fast google/flash (this plan): integrator, qa; alternative openai/mini: no roles"
+                )
+            ],
+        )
+        warnings = [message for level, message in findings if level == "warning"]
+        self.assertIn("model types pick pi models, so these roles on another CLI ignore theirs: qa", warnings)
+        self.assertFalse([message for message in warnings if message.startswith("alternative runs on")])  # no role uses it
+        self.assertIn(f"{models_path_file}.smart: pi takes no thinking level 'lots'; use one of off, minimal, low, medium, high, xhigh, max", errors)
+        self.assertTrue(any(message.startswith(f"invalid JSON in {models_path_file}") for message in broken))
+
+    def test_check_warns_when_the_alternative_shares_a_vendor_or_a_role_has_no_model_type(self):
+        data = template_plan()
+        data["project"] = {"brief": "demo", "acceptance": ["works"]}
+        data["runtime"]["tiers"] = {"smart": {"model": "openai/gpt"}, "alternative": {"model": "openai/mini"}}
+        del data["roles"]["integrator"]["tier"]
+        with tempfile.TemporaryDirectory() as directory:
+            warnings = [message for level, message in check_plan(Plan.from_dict(data), Path(directory)) if level == "warning"]
+        self.assertIn("alternative runs on openai, like smart; pick another vendor so its reviews see the work differently", warnings)
+        self.assertIn("no model type (smart, fast, alternative), so the default model: integrator", warnings)
 
 
 if __name__ == "__main__":

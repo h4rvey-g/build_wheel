@@ -205,17 +205,31 @@ task. The TUI rings and notifies when a task starts waiting for you.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
 `a` approve or `n` reject a proposed rerun, `t` answer the selected (or
-first) blocked task, `e` edit the plan, `m` set the
-model and thinking level of the selected role. Starting, stopping, and
-deciding take two presses.
+first) blocked task, `e` edit the plan, `m` choose models (below). Starting,
+stopping, and deciding take two presses.
 
-`m` writes `runtime.overrides.<role>` in the plan, for example
-`{"model": "opus", "thinking": "high"}`; an empty model or `default` thinking
-falls back to `runtime.model` and the CLI's own setting. It works during a run:
-the next agent the role starts uses it, and agents already running keep theirs.
-build_wheel passes the level as `--thinking` to pi, `--effort` to Claude Code,
-and `-c model_reasoning_effort` to Codex; `check` rejects a level the role's CLI
-doesn't take. Other CLIs get neither model nor thinking level. Runner output goes to
+Every role has a model type, `"tier"` in its plan entry, set when the plan is
+written: `smart` for planning, important or hard work, `fast` for routine work,
+and `alternative`, a model of another vendor and style than the other two, for
+reviews. The presets are coordinator `smart`, integrator `fast`, qa
+`alternative`. You choose what each type runs on with `m` on the project row:
+pick a type, filter pi's models (`pi --list-models`) by typing, or type any
+model id, then a thinking level, and save it for all projects
+(`~/.build_wheel/models.json`) or this project only (`runtime.tiers` in the
+plan, which wins). Saving for all projects also drops this project's choice.
+
+`m` on a role puts it on another type, or gives it a model of its own
+(`runtime.overrides.<role>`: `model`, `thinking`), which replaces its type's
+until you put it back on a type. A role without a chosen model falls back to
+`runtime.model`, then the CLI's own default. Types pick pi models, so a role on
+another CLI ignores its type, and `m` asks it for a model id. Choices work
+during a run: the next agent a role starts uses them, and agents already
+running keep theirs. The project row's plan check lists each type's model and
+roles, and warns about a role without a type or an alternative that shares a
+vendor with smart or fast. build_wheel passes the level as `--thinking` to pi,
+`--effort` to Claude Code, and `-c model_reasoning_effort` to Codex; `check`
+rejects a level the role's CLI doesn't take. Other CLIs get neither model nor
+thinking level. Runner output goes to
 `.build_wheel/runner.log`. pi transcripts go
 to `~/.build_wheel/sessions/<run>/<role>`, one session per task and iteration:
 retries and review rounds continue it, while another task, or the same task in
@@ -236,6 +250,7 @@ Every other role is a **compartment**:
 ```json
 {
   "prompt": "Estimate blood-pressure trajectories from the measurements you are given.",
+  "tier": "smart",
   "permissions": {
     "read": ["reference/codebook"],
     "write": [],

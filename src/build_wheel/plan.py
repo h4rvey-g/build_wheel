@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity import atomic_json_write
-from .models import PLAN_DIR, Plan, PlanError, Role, ancestors, covers, is_core
+from .models import PLAN_DIR, TIERS, Plan, PlanError, Role, ancestors, covers, is_core, parse_tiers
 from .runner import THINKING
 
 
@@ -44,6 +44,60 @@ def set_role_runtime(root: Path, role: str, model: str | None, thinking: str | N
     else:
         overrides.pop(role, None)
     Plan.from_dict(data)  # never write a plan that doesn't load
+    atomic_json_write(path, data)
+
+
+def set_role_tier(root: Path, role: str, tier: str) -> None:
+    """Put a role on a model type in plan.json; a model of its own gives way. The rest of the file stays."""
+    path = plan_path(root)
+    data = json.loads(path.read_text())
+    data["roles"][role]["tier"] = tier
+    overrides = data.setdefault("runtime", {}).setdefault("overrides", {})
+    override = {key: value for key, value in overrides.get(role, {}).items() if key not in ("model", "thinking") and value}
+    if override:
+        overrides[role] = override
+    else:
+        overrides.pop(role, None)
+    Plan.from_dict(data)  # never write a plan that doesn't load
+    atomic_json_write(path, data)
+
+
+def models_path() -> Path:
+    """The user's model for each model type, shared by every project; a plan's runtime.tiers overrides it."""
+    return Path.home() / ".build_wheel" / "models.json"
+
+
+def load_models() -> dict[str, dict[str, str]]:
+    path = models_path()
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as exc:
+        raise PlanError(f"invalid JSON in {path}: {exc}") from exc
+    return parse_tiers(data, str(path))
+
+
+def set_tier_model(root: Path | None, tier: str, model: str | None, thinking: str | None) -> None:
+    """Choose a model type's model and thinking level for every project (`root` None) or for one plan.
+
+    No model and no thinking level clears the choice there: a plan then falls back to the user's, the user's to the
+    default model.
+    """
+    path = models_path() if root is None else plan_path(root)
+    data = json.loads(path.read_text()) if root is not None or path.exists() else {}
+    tiers = data if root is None else data.setdefault("runtime", {}).setdefault("tiers", {})
+    entry = {key: value for key, value in {"model": model, "thinking": thinking}.items() if value}
+    if entry:
+        tiers[tier] = entry
+    else:
+        tiers.pop(tier, None)
+    if root is None:
+        parse_tiers(data, str(path))
+    else:
+        if not tiers:
+            del data["runtime"]["tiers"]
+        Plan.from_dict(data)  # never write a plan that doesn't load
     atomic_json_write(path, data)
 
 
@@ -92,6 +146,7 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         if level and level not in THINKING.get(cli, ()):
             choices = f"; use one of {', '.join(THINKING[cli])}" if cli in THINKING else ""
             findings.append(("error", f"{name}: {cli} takes no thinking level {level!r}{choices}"))
+    findings.extend(_model_findings(plan))
     if "coordinator" not in plan.roles:
         findings.append(("warning", "no coordinator, so any failed or escalated task ends the run"))
     unassigned = [task.id for task in plan.tasks if task.role is None]
@@ -143,6 +198,41 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
         readers = [name for name, role in plan.roles.items() if any(covers(path, secret.name) for path in role.permissions.read)]
         if readers:
             findings.append(("note", f"{secret.name} is readable by {', '.join(readers)}"))
+    return findings
+
+
+def _model_findings(plan: Plan) -> list[tuple[str, str]]:
+    """What each model type runs on and who uses it, and the model type choices that can't work as meant."""
+    findings: list[tuple[str, str]] = []
+    try:
+        defaults = load_models()
+    except PlanError as exc:
+        findings.append(("error", str(exc)))
+        defaults = {}
+    for where, tiers in (("runtime.tiers", plan.tiers), (str(models_path()), defaults)):
+        for tier, entry in tiers.items():
+            if entry.get("thinking") and entry["thinking"] not in THINKING["pi"]:
+                findings.append(("error", f"{where}.{tier}: pi takes no thinking level {entry['thinking']!r}; use one of {', '.join(THINKING['pi'])}"))
+    chosen = {tier: plan.tiers.get(tier, defaults.get(tier, {})) for tier in TIERS}
+    users = {tier: [name for name, role in plan.roles.items() if role.tier == tier] for tier in TIERS}
+    summary = "; ".join(
+        f"{tier} {chosen[tier].get('model') or 'not chosen, so the default model'}"
+        + (f" · thinking {chosen[tier]['thinking']}" if chosen[tier].get("thinking") else "")
+        + (" (this plan)" if tier in plan.tiers else "")
+        + f": {', '.join(users[tier]) or 'no roles'}"
+        for tier in TIERS
+    )
+    findings.append(("note", f"model types, chosen with m on the project row: {summary}"))
+    untyped = [name for name, role in plan.roles.items() if role.tier is None]
+    if untyped:
+        findings.append(("warning", f"no model type ({', '.join(TIERS)}), so the default model: {', '.join(untyped)}"))
+    elsewhere = [name for name, role in plan.roles.items() if role.tier and (plan.role_runtime.get(name, {}).get("cli") or plan.default_cli) != "pi"]
+    if elsewhere:
+        findings.append(("warning", f"model types pick pi models, so these roles on another CLI ignore theirs: {', '.join(elsewhere)}"))
+    vendor = {tier: (chosen[tier].get("model") or "").partition("/")[0] if "/" in (chosen[tier].get("model") or "") else None for tier in TIERS}
+    same = [tier for tier in ("smart", "fast") if vendor["alternative"] and vendor[tier] == vendor["alternative"]]
+    if users["alternative"] and same:
+        findings.append(("warning", f"alternative runs on {vendor['alternative']}, like {' and '.join(same)}; pick another vendor so its reviews see the work differently"))
     return findings
 
 

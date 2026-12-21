@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -11,6 +11,23 @@ class PlanError(ValueError):
 
 
 PLAN_DIR = ".build_wheel"  # the plan, run state, messages and every cell: whoever reads it sees the whole job
+# Model types a role runs on: smart for planning, important or hard work; fast for routine work; alternative, another
+# vendor and style than the other two, for reviews. The user picks each type's model, for every project or one plan.
+TIERS = ("smart", "fast", "alternative")
+
+
+def parse_tiers(value: Any, where: str) -> dict[str, dict[str, str]]:
+    """{model type: {"model": ..., "thinking": ...}}, without empty values."""
+    if not isinstance(value, dict):
+        raise PlanError(f"{where} must be an object")
+    tiers: dict[str, dict[str, str]] = {}
+    for tier, entry in value.items():
+        if tier not in TIERS:
+            raise PlanError(f"{where} has an unknown model type {tier!r}; use {', '.join(TIERS)}")
+        if not isinstance(entry, dict) or any(key not in ("model", "thinking") or not isinstance(item, (str, type(None))) for key, item in entry.items()):
+            raise PlanError(f"{where}.{tier} must be an object with a model and a thinking string")
+        tiers[tier] = {key: item for key, item in entry.items() if item}
+    return tiers
 
 
 def cell(role_name: str) -> str:
@@ -87,6 +104,7 @@ class Role:
     prompt: str
     permissions: Permissions
     instances: int = 1  # agent sessions of this role that may work at once, each on its own task
+    tier: str | None = None  # its model type, one of TIERS; None: the plan's default model
 
     @classmethod
     def from_dict(cls, value: Any) -> "Role":
@@ -97,10 +115,18 @@ class Role:
         instances = value.get("instances", 1)
         if type(instances) is not int or instances < 1:
             raise PlanError("role instances must be a whole number of at least 1")
-        return cls(prompt=value["prompt"], permissions=Permissions.from_dict(value.get("permissions", {})), instances=instances)
+        tier = value.get("tier")
+        if tier is not None and tier not in TIERS:
+            raise PlanError(f"role tier must be one of {', '.join(TIERS)}, not {tier!r}")
+        return cls(prompt=value["prompt"], permissions=Permissions.from_dict(value.get("permissions", {})), instances=instances, tier=tier)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"prompt": self.prompt, "permissions": self.permissions.to_dict(), **({"instances": self.instances} if self.instances != 1 else {})}
+        return {
+            "prompt": self.prompt,
+            **({"tier": self.tier} if self.tier else {}),
+            "permissions": self.permissions.to_dict(),
+            **({"instances": self.instances} if self.instances != 1 else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -250,7 +276,7 @@ def effective_role(role: Role, task: Task) -> Role:
     own = cell(task.role)
     write = tuple(dict.fromkeys((*(task.write or role.permissions.write), own)))
     permissions = Permissions(tuple(dict.fromkeys((*role.permissions.read, *write))), write, role.permissions.contact)
-    return Role(role.prompt, permissions, role.instances)
+    return replace(role, permissions=permissions)
 
 
 def run_order(tasks: Iterable[Task]) -> list[Task]:
@@ -285,6 +311,19 @@ class Plan:
     tasks: tuple[Task, ...]
     parallel: int | None = None  # most tasks at once; None: as many as the roles' instances and write paths allow
     version: int = 1
+    tiers: dict[str, dict[str, str]] = field(default_factory=dict)  # this plan's models for model types, over the user's
+
+    def runtime_for(self, role: str, defaults: dict[str, dict[str, str]]) -> dict[str, str | None]:
+        """The CLI, model and thinking level the role's next agent gets.
+
+        The role's own model replaces its model type's. A type takes this plan's choice, else the user's `defaults`,
+        and applies to pi roles only, since its models are pi's.
+        """
+        override = self.role_runtime.get(role, {})
+        cli = override.get("cli") or self.default_cli
+        tier = self.roles[role].tier if role in self.roles else None
+        entry = {} if override.get("model") or cli != "pi" or tier is None else self.tiers.get(tier, defaults.get(tier, {}))
+        return {"cli": cli, "model": override.get("model") or entry.get("model") or self.default_model, "thinking": override.get("thinking") or entry.get("thinking")}
 
     @classmethod
     def from_dict(cls, value: Any) -> "Plan":
@@ -322,6 +361,7 @@ class Plan:
             if any(value is not None and not isinstance(value, str) for value in override.values()):
                 raise PlanError(f"runtime override for role {role_name!r} must contain strings or null")
             role_runtime[role_name] = {key: value for key, value in override.items()}
+        tiers = parse_tiers(runtime.get("tiers", {}), "runtime.tiers")
         raw_roles = value.get("roles")
         if not isinstance(raw_roles, dict) or not raw_roles:
             raise PlanError("roles must be a non-empty object")
@@ -375,6 +415,7 @@ class Plan:
             roles=roles,
             tasks=tasks,
             parallel=parallel,
+            tiers=tiers,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -385,6 +426,7 @@ class Plan:
                 "cli": self.default_cli,
                 "model": self.default_model,
                 **({"parallel": self.parallel} if self.parallel else {}),
+                **({"tiers": self.tiers} if self.tiers else {}),
                 "overrides": self.role_runtime,
             },
             "roles": {name: role.to_dict() for name, role in self.roles.items()},

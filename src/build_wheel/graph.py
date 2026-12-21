@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
 from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, task_problem
-from .plan import load_plan, plan_path
+from .plan import load_models, load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
     DECISION_PREFIX,
@@ -418,23 +418,26 @@ class RunEngine:
         rerun = self._last_reset(task_id)
         return f"{self.run_id}-{name}-{task_id}" + (f"-i{rerun['iteration']}" if rerun else "")
 
-    def _request_for(self, task: Task, role: Role, prompt: str, model: str | None = None, session: str | None = None) -> AgentRequest:
-        runtime = self.plan.role_runtime.get(task.role, {})
-        try:  # reread, so a model or thinking level changed in the TUI reaches the next agent this run starts
-            live = load_plan(plan_path(self.project_root)).role_runtime.get(task.role, {})
-            runtime = {**runtime, "model": live.get("model"), "thinking": live.get("thinking")}
+    def _request_for(self, task: Task, role: Role, prompt: str, session: str | None = None) -> AgentRequest:
+        plan = self.plan
+        try:  # reread, so a model chosen in the TUI reaches the next agent this run starts
+            live = load_plan(plan_path(self.project_root))
+            plan = live if task.role in live.roles else plan
         except PlanError:
             pass  # missing or mid-edit: keep what the run started with
-        cli = runtime.get("cli") or self.plan.default_cli
-        selected_model = model if model is not None else (runtime.get("model") or self.plan.default_model)
+        try:
+            defaults = load_models()
+        except PlanError:
+            defaults = {}  # check reports the broken file; agents get the default model meanwhile
+        runtime = plan.runtime_for(task.role, defaults)
         return AgentRequest(
             role_name=task.role,
             task=task,
             prompt=prompt,
             session_id=session or self._session(task.role, task.id),
-            model=selected_model,
-            cli=cli,
-            thinking=runtime.get("thinking"),
+            model=runtime["model"],
+            cli=self.plan.role_runtime.get(task.role, {}).get("cli") or self.plan.default_cli,  # the CLI the run started with
+            thinking=runtime["thinking"],
             system=system_prompt(task.role, role),
         )
 
