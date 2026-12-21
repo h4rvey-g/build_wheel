@@ -216,7 +216,7 @@ class RunEngine:
             self._decide(state, decision)
         self._apply_replies(state)
         if state["status"] == "running":
-            # A person is talking in these roles' sessions; an agent started on one now would write over their exchange.
+            # A person is working with an agent of these roles, which takes the role's place until they close it.
             attending = {record.get("role") for _, record, live in self.store.attaches() if live}
             completed, held = set(state["completed"]), set(state["blocked"])
             busy = [task for task, *_ in self.running.values()]
@@ -251,21 +251,22 @@ class RunEngine:
         used = {instance for other, _, _, instance in self.running.values() if other.role == task.role}
         instance = min(set(range(1, role.instances + 1)) - used)
         earlier, new = self.messages.for_role(task.role)
-        rerun = next((item for item in reversed(self.iterations) if task.id in item["reset"]), None)
+        rerun = self._last_reset(task.id)
         out = self.project_root / out_dir(task.role, task.id)
         if rerun:
-            kept = out.with_name(f"{task.id}.before-iteration-{rerun['iteration']}")
-            if out.exists() and not kept.exists():
-                out.rename(kept)  # declared outputs keep their names, so the superseded ones move aside
+            kept = f"{out_dir(task.role, task.id)}.before-iteration-{rerun['iteration']}"
+            if out.exists() and not (self.project_root / kept).exists():
+                out.rename(self.project_root / kept)  # declared outputs keep their names, so the superseded ones move aside
             if is_core(role):
                 preface = (
                     f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
-                    f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded. "
-                    "Keep them for the record, put the new results alongside, and say what changed."
+                    f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded; "
+                    f"its earlier outputs were moved to {kept}/. Keep earlier results for the record, put the new results alongside, "
+                    "and say what changed."
                 )
             else:  # a compartment hears only the note, not which gate objected or why
                 preface = (
-                    f"This task runs again; its earlier results are superseded and kept in {out.name}.before-iteration-{rerun['iteration']}. "
+                    f"This task runs again; its earlier results are superseded and kept in {kept}/. "
                     + (f"Note with the rerun: {rerun['note']}" if rerun.get("note") else "Redo it and say what changed.")
                 )
         # Who wrote each part: the system prompt gives only the plan's text the user's authority.
@@ -286,10 +287,10 @@ class RunEngine:
             problem = self._stage(task)
         except OSError as exc:
             problem = f"could not stage inputs: {exc}"
-        request = self._request_for(task, role, task.prompt, instance=instance)
+        request = self._request_for(task, role, task.prompt)
         request = replace(request, prompt=prompt_for(request, role, new, earlier, self._inputs(task)))
         self.store.activity.emit("task_started", role=task.role, task=task.id, instance=instance if role.instances > 1 else None)
-        work = (lambda: (AgentResult(1, "", problem), [])) if problem else (lambda: self._run_task(request, role))
+        work = (lambda: (AgentResult(1, "", problem), [], [])) if problem else (lambda: self._run_task(request, role))
         self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance)
 
     def _inputs(self, task: Task) -> dict[str, str]:
@@ -330,28 +331,29 @@ class RunEngine:
         except Exception as exc:  # a runner bug must fail this task, not abandon the agents still running in other threads
             return AgentResult(1, "", f"runner error: {exc!r}")
 
-    def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult]]:
+    def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
         """Do the task, reviewed if it has a review, then check that it delivered every declared output."""
-        result, reviews = self._work(request, role)
+        result, reviews, rounds = self._work(request, role)
         task = request.task
         if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)):
             out = self.project_root / out_dir(task.role, task.id)
             missing = [name for name in task.outputs if not (out / name).exists()]
             if missing:
-                return AgentResult(1, result.output, f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"), reviews
-        return result, reviews
+                return AgentResult(1, result.output, f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"), reviews, rounds
+        return result, reviews, rounds
 
-    def _work(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult]]:
+    def _work(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
         """Run the task's agent and, when the task has a review, its reviewer, round after round until a pass.
 
         Rounds are unlimited. The worker keeps its session, so it revises with its own context; the reviewer has one
-        session per task, so reviews of tasks running side by side don't mix. Returns the worker's result, its
-        outputs from every round joined, and the reviewer's results, recorded by the caller on the main thread.
+        session per task, so reviews of tasks running side by side don't mix. Returns the worker's result with its
+        outputs from every round joined, the reviewer's results, and the worker's output of each round, recorded by
+        the caller on the main thread.
         """
         result = self._run_agent(request, role)
         task, review = request.task, request.task.review
         if review is None:
-            return result, []
+            return result, [], [result.output]
         outputs: list[str] = [result.output]
         reviews: list[AgentResult] = []
         round_number = 0
@@ -362,29 +364,29 @@ class RunEngine:
             reviewer = effective_role(self.plan.roles[review.by], asked)
             # the reviewer sees the deliverables, and nothing else of the worker's cell
             reviewer = replace(reviewer, permissions=replace(reviewer.permissions, read=(*reviewer.permissions.read, out_dir(task.role, task.id))))
-            verdict_request = self._request_for(asked, reviewer, asked.prompt, session=f"{self.run_id}-{review.by}-review-{task.id}")
-            verdict_result = self._run_agent(replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [])), reviewer)
+            verdict_request = self._request_for(asked, reviewer, asked.prompt, session=self._session(f"{review.by}-review", task.id))
+            verdict_result = self._run_agent(replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [], control=True)), reviewer)
             reviews.append(verdict_result)
             joined = "\n".join(outputs)
             if not verdict_result.ok:
-                return AgentResult(verdict_result.exit_code, joined, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews
+                return AgentResult(verdict_result.exit_code, joined, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews, outputs
             if _stop_reason(verdict_result.output):
-                return AgentResult(0, joined, ""), reviews  # the caller escalates the reviewer's reason
+                return AgentResult(0, joined, ""), reviews, outputs  # the caller escalates the reviewer's reason
             verdict = parse_review(verdict_result.output)
             if verdict is None:
-                return AgentResult(1, joined, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews
+                return AgentResult(1, joined, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews, outputs
             self.store.activity.emit(
                 "review_round", role=review.by, task=task.id, detail=f"round {round_number}: {verdict[0]}" + (f": {verdict[1]}" if verdict[1] else "")
             )
             if verdict[0] == "pass":
-                return AgentResult(0, joined, ""), reviews
+                return AgentResult(0, joined, ""), reviews, outputs
             if self.store.stop_requested():
-                return AgentResult(1, joined, f"stopped after review round {round_number}"), reviews
+                return AgentResult(1, joined, f"stopped after review round {round_number}"), reviews, outputs
             revision = replace(task, prompt=self._revision_prompt(task, round_number, verdict[1]))
             revision_request = replace(request, task=revision)
             result = self._run_agent(replace(revision_request, prompt=prompt_for(revision_request, role, [], [], self._inputs(task))), role)
             outputs.append(result.output)
-        return AgentResult(result.exit_code, "\n".join(outputs), result.error), reviews
+        return AgentResult(result.exit_code, "\n".join(outputs), result.error), reviews, outputs
 
     def _review_prompt(self, task: Task, round_number: int, report: str) -> str:
         criteria = f"What to check:\n{task.review.prompt}\n\n" if task.review.prompt else ""
@@ -406,9 +408,17 @@ class RunEngine:
             "the reviewer decides."
         )
 
-    def _request_for(
-        self, task: Task, role: Role, prompt: str, model: str | None = None, instance: int = 1, session: str | None = None
-    ) -> AgentRequest:
+    def _last_reset(self, task_id: str) -> dict | None:
+        """The rerun that last reset `task_id`, if any."""
+        return next((item for item in reversed(self.iterations) if task_id in item["reset"]), None)
+
+    def _session(self, name: str, task_id: str) -> str:
+        """One session per task and iteration: retries and review rounds continue it; other tasks and iterations start
+        fresh, so they don't pay for or lean on transcripts that aren't theirs."""
+        rerun = self._last_reset(task_id)
+        return f"{self.run_id}-{name}-{task_id}" + (f"-i{rerun['iteration']}" if rerun else "")
+
+    def _request_for(self, task: Task, role: Role, prompt: str, model: str | None = None, session: str | None = None) -> AgentRequest:
         runtime = self.plan.role_runtime.get(task.role, {})
         try:  # reread, so a model or thinking level changed in the TUI reaches the next agent this run starts
             live = load_plan(plan_path(self.project_root)).role_runtime.get(task.role, {})
@@ -421,8 +431,7 @@ class RunEngine:
             role_name=task.role,
             task=task,
             prompt=prompt,
-            # instance 1 keeps the plain name, so runs started before instances existed resume their sessions
-            session_id=session or (f"{self.run_id}-{task.role}" if instance == 1 else f"{self.run_id}-{task.role}-{instance}"),
+            session_id=session or self._session(task.role, task.id),
             model=selected_model,
             cli=cli,
             thinking=runtime.get("thinking"),
@@ -550,7 +559,7 @@ class RunEngine:
 
     def session_of(self, task_id: str) -> tuple[AgentRequest, Role, str | None]:
         """The request that resumes the session `task_id` last ran in, so a person can talk with its agent, and the task
-        whose agent is in that session right now, if any. KeyError if unknown."""
+        of its role working on that instance right now, if any. KeyError if unknown."""
         self._state()  # tasks the coordinator added or assigned
         task = self.tasks[task_id]
         if task.role is None:
@@ -572,16 +581,23 @@ class RunEngine:
             (other for other, number in unfinished.items() if other in self.tasks and self.tasks[other].role == task.role and number == instance),
             None,
         )
-        return self._request_for(task, role, "", instance=instance), role, busy if self.store.runner_alive() else None
+        return self._request_for(task, role, ""), role, busy if self.store.runner_alive() else None
 
     def _reject(self, task: Task, reasons: tuple[str, ...]) -> None:
         """Marker lines the runtime dropped are logged, so nobody mistakes a dropped message or task for a sent one."""
         for reason in reasons:
             self.store.activity.emit("marker_rejected", role=task.role, task=task.id, detail=reason)
 
-    def _record_messages(self, result: AgentResult, task: Task, role: Role) -> None:
-        messages, rejected = parse_messages(result.output, task.role, role.permissions.contact)
-        for message in messages:
+    def _record_messages(self, outputs: list[str], task: Task, role: Role) -> None:
+        """Send the messages in an agent's outputs, one per review round. A later round's messages to a recipient replace
+        the earlier rounds', so a revised result doesn't arrive beside the claims it superseded."""
+        latest: dict[str, list[Message]] = {}
+        for output in outputs:
+            messages, rejected = parse_messages(output, task.role, role.permissions.contact)
+            self._reject(task, rejected)
+            for recipient in dict.fromkeys(item.recipient for item in messages):
+                latest[recipient] = [item for item in messages if item.recipient == recipient]
+        for message in (item for group in latest.values() for item in group):
             message = self.messages.add(message)
             self.store.activity.emit(
                 "message_sent",
@@ -591,7 +607,6 @@ class RunEngine:
                 detail=message.body,
                 message_id=message.message_id,
             )
-        self._reject(task, rejected)
 
     def _collect(self, state: GraphState) -> GraphState:
         """Wait for any running agent to finish and record what it did, or for a person's answer to apply."""
@@ -601,16 +616,15 @@ class RunEngine:
         future = next(iter(done))
         task, shown, started_in, _ = self.running.pop(future)
         task_id, role = task.id, effective_role(self.plan.roles[task.role], task)
-        result, reviews = future.result()
+        result, reviews, rounds = future.result()
         if self.reset_at.get(task_id, 0) > started_in:
             # A rerun reset it while it ran, so this result belongs to an iteration that no longer counts.
             self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="a rerun reset it while it ran")
             self._persist(state)
             return state
-        self._record_messages(result, task, role)
+        self._record_messages(rounds, task, role)
         if task.review:
-            for review in reviews:
-                self._record_messages(review, replace(task, role=task.review.by), self.plan.roles[task.review.by])
+            self._record_messages([review.output for review in reviews], replace(task, role=task.review.by), self.plan.roles[task.review.by])
         # A reviewer can ask for help even when the task owner is the coordinator.
         blocked = parse_blocked(result.output) if task.role == "coordinator" else None
         escalated = None if blocked else _stop_reason(result.output)
@@ -687,7 +701,7 @@ class RunEngine:
         role = effective_role(self.plan.roles["coordinator"], asked)
         request = self._request_for(asked, role, asked.prompt, session=session)
         result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
-        self._record_messages(result, asked, role)
+        self._record_messages([result.output], asked, role)
         if not result.ok:
             return result, (), default
         new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))

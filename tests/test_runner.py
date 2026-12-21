@@ -9,11 +9,13 @@ from unittest.mock import patch
 
 from build_wheel.models import Permissions, Role, Task
 from build_wheel.runner import (
+    CONTINUES,
     AgentRequest,
     Message,
     SubprocessRunner,
     agent_steps,
     assistant_text,
+    final_error,
     parse_blocked,
     parse_messages,
     parse_task_requests,
@@ -234,13 +236,46 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("BUILD_WHEEL_BLOCKED", prompt_for(request, role, [], []))  # the handoff names this task's manual folder
         self.assertNotIn("BUILD_WHEEL_BLOCKED", prompt_for(request, role, [], [], control=True))
 
-    def test_earlier_inbox_messages_are_repeated_only_for_clis_that_start_fresh(self):
+    def test_earlier_inbox_messages_are_repeated_since_each_task_starts_a_fresh_session(self):
         role = Role("work", Permissions.from_dict({}))
         new, earlier = [Message("qa", "work", "fresh news")], [Message("qa", "work", "old news")]
-        for cli, repeats in (("pi", False), ("codex", True)):
+        for cli in ("pi", "codex"):
             prompt = prompt_for(AgentRequest("work", Task("t", "work", "do"), "do", "s", cli=cli), role, new, earlier)
             self.assertIn("fresh news", prompt)
-            self.assertEqual("old news" in prompt, repeats, cli)
+            self.assertIn("Earlier messages, already read in previous tasks:\n- qa [message]: old news", prompt)
+
+    def test_a_pi_run_that_ends_on_a_failed_request_is_continued_in_its_session_and_else_fails(self):
+        def pi_output(text: str, stop: str = "stop", error: str | None = None) -> str:
+            message = {"role": "assistant", "content": [{"type": "text", "text": text}], "stopReason": stop}
+            return json.dumps({"type": "message_end", "message": {**message, **({"errorMessage": error} if error else {})}}) + "\n"
+
+        failed = pi_output("working", "error", "Request timed out.")
+        self.assertEqual(final_error(failed), "Request timed out.")
+        self.assertEqual(final_error(pi_output("x", "aborted")), "request aborted")
+        self.assertIsNone(final_error(failed + pi_output("done")))  # pi's own retry got through
+        self.assertIsNone(final_error('[{"type": "result"}]\nplain text'))
+        role = Role("work", Permissions.from_dict({}))
+        request = AgentRequest("worker", Task("task", "worker", "work"), "work", "run-worker-task")
+        prompts = []
+
+        def sandboxed(_, request, *args, **kwargs):
+            prompts.append(request.prompt)
+            return ["pi"], {}
+
+        for outputs, expected in (
+            ([failed, pi_output('done\nBUILD_WHEEL_MESSAGE {"to":"qa","body":"ok"}')], (0, "working\ndone")),
+            ([failed] * (CONTINUES + 1), (1, "working\nworking\nworking")),
+        ):
+            prompts.clear()
+            with tempfile.TemporaryDirectory() as directory, patch.object(SubprocessRunner, "sandboxed", sandboxed), patch(
+                "build_wheel.runner.run_until_idle", side_effect=[(0, output, "") for output in outputs]
+            ):
+                root = Path(directory)
+                result = SubprocessRunner("pi", "run").run(request, role, root, root / ".build_wheel")
+            self.assertEqual((result.exit_code, result.output.split("\nBUILD_WHEEL")[0]), expected)
+            self.assertEqual(prompts[0], "work")
+            self.assertTrue(all("Request timed out." in prompt and "Continue the current task" in prompt for prompt in prompts[1:]))
+        self.assertIn("its last model request failed: Request timed out.", result.error)
 
     def test_idle_watchdog_stops_a_silent_agent_but_not_one_that_keeps_printing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -248,6 +283,16 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(run_until_idle(chatty, Path(directory), {}, idle_timeout=1.0), (0, "1\n2\n3\n4\n", ""))
             silent = ["sh", "-c", "echo started; sleep 30"]
             self.assertEqual(run_until_idle(silent, Path(directory), {}, idle_timeout=0.5), (None, "started\n", ""))
+
+    def test_scratch_of_a_finished_run_goes_and_its_transcripts_stay(self):
+        with tempfile.TemporaryDirectory() as directory, patch("build_wheel.runner.Path.home", return_value=Path(directory)):
+            runner = SubprocessRunner("pi", "run1")
+            role_dir = runner.session_dir(AgentRequest("qa", Task("t", "qa", "x"), "x", "s"))
+            (role_dir / "tmp").mkdir(parents=True)
+            (role_dir / "tmp" / "auth.json").write_text("{}")
+            (role_dir / "s.jsonl").write_text("{}")
+            runner.clean_scratch()
+            self.assertEqual([path.name for path in role_dir.iterdir()], ["s.jsonl"])
 
     def test_unsupported_sandbox_backend_is_reported_as_such(self):
         with tempfile.TemporaryDirectory() as directory:

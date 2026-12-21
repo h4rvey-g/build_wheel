@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -28,9 +28,8 @@ ASSIGN_PREFIX = "BUILD_WHEEL_ASSIGN "
 # Sized for the longest legitimate silent step (a full test suite, a long answer), not for noticing a hang fast:
 # killing a healthy agent throws its work away, while a late kill only costs waiting.
 IDLE_TIMEOUT = 2 * 60 * 60
-# These CLIs get a per-role --session-id, so earlier task prompts, inbox included, are still in their context.
-# shortcut: assumes the pi session survives between tasks; check for its file if sessions ever get pruned.
-RESUMING_CLIS = ("pi",)
+# A pi run whose last model request failed (after pi's own retries) is continued in its session this many times.
+CONTINUES = 2
 # The opening of every system prompt: CORE_RULES for roles that read the run folder, CELL_RULES for the compartments.
 # Keep the words "first", "second" and "built" out of both: graph tests look for them in prompts.
 # Agents run with the user's own CLI configuration, so its general policies would otherwise compete with the plan.
@@ -204,6 +203,26 @@ def agent_steps(line: str) -> list[tuple[str, str]]:
         elif kind == "item.completed" and (item_type == "error" or item.get("status") == "failed"):
             steps.append(("agent_error", f"{item_type} failed: {_brief(item.get('message') or item.get('command'))}"))
     return [(event, detail.strip()) for event, detail in steps if detail.strip()]
+
+
+def final_error(stdout: str) -> str | None:
+    """The error a pi run ended on, when its last assistant message stopped with an error or was aborted.
+
+    `pi --mode json` exits 0 even then (only its text mode exits 1), so a run that died mid-task would pass as done.
+    """
+    error = None
+    for line in stdout.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        message = record.get("message")
+        if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+            stopped = message.get("stopReason")
+            error = (str(message.get("errorMessage") or "").strip() or f"request {stopped}") if stopped in ("error", "aborted") else None
+    return error
 
 
 def user_turns(session_dir: Path, session_id: str) -> int:
@@ -385,10 +404,10 @@ def parse_assignments(output: str) -> dict[str, str]:
 def prompt_for(
     request: AgentRequest, role: Role, new: list[Message], earlier: list[Message], inputs: dict[str, str] | None = None, *, control: bool = False
 ) -> str:
-    """`new` are inbox messages no finished task of this role has read; `earlier` only reach CLIs that start fresh.
+    """`new` are inbox messages no finished task of this role has read; `earlier` are the ones finished tasks read.
 
     `inputs` maps each input file of the task to what it contains, as its producer declared.
-    `control` is a coordinator assignment or decision, not a task with a workspace of its own.
+    `control` is a coordinator assignment or decision, or a review: not a task with a workspace of its own.
     """
     def listing(items: list[Message]) -> str:
         lines = []
@@ -404,8 +423,8 @@ def prompt_for(
         return "\n".join(lines)
 
     messages = listing(new) or "(none)"
-    # With several instances, another instance's session may have read them, so this one hasn't seen them.
-    if earlier and (request.cli not in RESUMING_CLIS or role.instances > 1):
+    # each task starts a fresh session, so messages an earlier task read aren't in its context
+    if earlier:
         messages += f"\n\nEarlier messages, already read in previous tasks:\n{listing(earlier)}"
     task, name = request.task, request.role_name
     interface = f"Your cell: {cell(name)}"
@@ -621,9 +640,7 @@ class SubprocessRunner:
         sandbox_binary = shutil.which(binary_name)
         if sandbox_binary is None:
             raise OSError(f"required sandbox executable not found: {binary_name}")
-        settings_path = runtime_dir / "sandbox" / f"{request.role_name}-{request.task.id}.json"
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        # pi keeps its per-role sessions here so a role resumes them; codex and claude use their own storage.
+        # pi keeps its sessions here, a folder per role; codex and claude use their own storage.
         session_dir = self.session_dir(request)
         temporary_dir = session_dir / "tmp"
         temporary_dir.mkdir(parents=True, exist_ok=True)
@@ -634,14 +651,24 @@ class SubprocessRunner:
             command = [sandbox_binary, "-p", seatbelt_profile(project_root, role), *agent_command]
         else:
             system_write = (session_dir, *cli_state_paths(request.cli))
+            settings_path = runtime_dir / "sandbox" / f"{request.role_name}-{request.task.id}.json"
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
             settings_path.write_text(json.dumps(srt_settings(project_root, role, system_write), indent=2) + "\n")
             command = [sandbox_binary, "--settings", str(settings_path), *agent_command]
         environment = os.environ.copy()
         environment.update({"BUILD_WHEEL_ROLE": request.role_name, "BUILD_WHEEL_RUN_ID": self.run_id, "TMPDIR": str(temporary_dir)})
         return command, environment
 
+    def run_dir(self) -> Path:
+        return Path.home() / ".build_wheel" / "sessions" / self.run_id
+
     def session_dir(self, request: AgentRequest) -> Path:
-        return Path.home() / ".build_wheel" / "sessions" / self.run_id / request.role_name
+        return self.run_dir() / request.role_name
+
+    def clean_scratch(self) -> None:
+        """Delete the agents' $TMPDIR folders of a finished run; the transcripts stay."""
+        for folder in self.run_dir().glob("*/tmp"):
+            shutil.rmtree(folder, ignore_errors=True)
 
     def run(self, request: AgentRequest, role: Role, project_root: Path, runtime_dir: Path) -> AgentResult:
         activity = ActivityLog(runtime_dir / "activity.jsonl")
@@ -650,14 +677,26 @@ class SubprocessRunner:
             for event, detail in agent_steps(line):
                 activity.emit(event, role=request.role_name, task=request.task.id, detail=detail)
 
+        texts: list[str] = []
         try:
-            command, environment = self.sandboxed(request, role, project_root, runtime_dir)
-            exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT, on_line=show_steps)
+            for attempt in range(CONTINUES + 1):
+                command, environment = self.sandboxed(request, role, project_root, runtime_dir)
+                exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT, on_line=show_steps)
+                texts.append(assistant_text(stdout))
+                error = final_error(stdout) if exit_code == 0 else None
+                if not error or attempt == CONTINUES:
+                    break
+                activity.emit(
+                    "agent_error", role=request.role_name, task=request.task.id, detail=f"continuing in its session ({attempt + 1} of {CONTINUES})"
+                )
+                request = replace(request, prompt=f"Your last model request failed: {error}\nContinue the current task from where you left off, then end with your report.")
         except OSError as exc:
-            return AgentResult(127, "", str(exc))
+            return AgentResult(127, "\n".join(texts), str(exc))
         if exit_code is None:
-            return AgentResult(124, assistant_text(stdout), f"no output for {IDLE_TIMEOUT // 60} minutes, stopped as stalled")
-        return AgentResult(exit_code, assistant_text(stdout), stderr.strip()[-500:])
+            return AgentResult(124, "\n".join(texts), f"no output for {IDLE_TIMEOUT // 60} minutes, stopped as stalled")
+        if error:
+            return AgentResult(1, "\n".join(texts), f"its last model request failed: {error}")
+        return AgentResult(exit_code, "\n".join(texts), stderr.strip()[-500:])
 
 
 def run_until_idle(

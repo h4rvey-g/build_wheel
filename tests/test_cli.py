@@ -93,7 +93,7 @@ class CliTests(unittest.TestCase):
             def person(writes: bool):
                 """Stands in for interactive pi: checks the attach is held, then writes to the agent or leaves."""
                 message = json.dumps({"type": "message", "message": {"role": "user", "content": "logged in"}})
-                script = f"open({str(sessions / 't_r1-qa.jsonl')!r}, 'a').write({message!r} + '\\n')" if writes else "pass"
+                script = f"open({str(sessions / 't_r1-qa-fetch.jsonl')!r}, 'a').write({message!r} + '\\n')" if writes else "pass"
 
                 def sandboxed(runner, request, role, project_root, runtime_dir, interactive=False):
                     seen.append((request.session_id, interactive, [live for _, _, live in RunStore(root).attaches()]))
@@ -117,7 +117,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual((task, record["role"], record["turns"], live), ("fetch", "qa", 0, False))  # left for the runner
             events = [json.loads(line)["event"] for line in (root / ".build_wheel" / "activity.jsonl").read_text().splitlines()]
             self.assertEqual(events, ["user_attached", "user_detached", "user_attached"])
-            self.assertEqual(seen[0][:2], ("r1-qa", True))
+            self.assertEqual(seen[0][:2], ("r1-qa-fetch", True))
             self.assertEqual(main(["attach", str(root), "nope"]), 2)
             # another qa task is working in the same session: no second writer
             make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}, {"id": "tidy", "role": "qa", "prompt": "y"}])
@@ -126,6 +126,18 @@ class CliTests(unittest.TestCase):
             with mock.patch.object(RunStore, "runner_alive", return_value=True), mock.patch("build_wheel.cli.subprocess.run") as run:
                 self.assertEqual(main(["attach", str(root), "fetch"]), 2)
                 run.assert_not_called()
+
+    def test_on_a_mac_the_runner_keeps_the_machine_awake_until_it_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_checked_project(root)
+            with (
+                mock.patch("build_wheel.cli.sys.platform", "darwin"),
+                mock.patch("build_wheel.cli.subprocess.Popen") as popen,
+                mock.patch("build_wheel.cli.RunEngine.run", return_value={"status": "stopped"}),
+            ):
+                self.assertEqual(main(["_run", str(root)]), 1)
+            self.assertEqual(popen.call_args.args[0], ["caffeinate", "-i", "-w", str(os.getpid())])
 
     def test_status_reports_a_run_whose_runner_died(self):
         with tempfile.TemporaryDirectory() as directory:

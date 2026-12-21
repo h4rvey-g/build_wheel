@@ -154,8 +154,8 @@ opens a float pane with the agent's own pi session, resumed in its role's
 sandbox: you see what it did and asked, and talk with it there. Close the pane
 or quit pi whenever you like. If you wrote anything, the task goes on in that
 session with your conversation in its context; if you didn't, it keeps
-waiting. No agent of that role starts while the pane is open, so nothing
-writes over your exchange. `build-wheel attach . TASK` does the same in any
+waiting. No other agent of that role starts while the pane is open.
+`build-wheel attach . TASK` does the same in any
 terminal. Elsewhere, or for Claude Code and Codex, `t` asks for a typed reply,
 which the task's next attempts get marked `From the user`; leave it empty once
 you have done the requested action. Either way a running run applies your
@@ -164,7 +164,11 @@ and `start` retries every held task. The coordinator sees your typed replies
 if the task escalates again.
 
 Stopping starts no new tasks and lets the running ones finish. An agent that
-prints nothing for two hours is stopped as stalled, which counts as a failed attempt. Marker lines the runtime
+prints nothing for two hours is stopped as stalled, which counts as a failed attempt. A pi agent whose
+last model request fails, after pi's own retries, is continued in its session up to twice before the
+attempt fails, so a network error never passes for finished work. On macOS the runner holds off idle
+sleep (`caffeinate -i`) until it exits: a sleeping Mac freezes agents mid-request. Closing the lid on
+battery still sleeps. Marker lines the runtime
 drops, such as a message to a role outside the contact list, appear in the
 activity with the reason. `status` reports a run whose runner process died as
 `runner exited`.
@@ -213,8 +217,12 @@ build_wheel passes the level as `--thinking` to pi, `--effort` to Claude Code,
 and `-c model_reasoning_effort` to Codex; `check` rejects a level the role's CLI
 doesn't take. Other CLIs get neither model nor thinking level. Runner output goes to
 `.build_wheel/runner.log`. pi transcripts go
-to `~/.build_wheel/sessions/<run>/<role>`, so a role resumes its session; Claude
-Code and Codex transcripts go to their usual storage.
+to `~/.build_wheel/sessions/<run>/<role>`, one session per task and iteration:
+retries and review rounds continue it, while another task, or the same task in
+a later iteration, starts fresh and gets the role's earlier messages again.
+Agents' `$TMPDIR` is `tmp/` in the same folder, deleted when the run completes.
+Claude Code and Codex transcripts go to their usual storage. A review round's
+messages to a role replace those of earlier rounds.
 
 ## Core and compartments
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -96,8 +97,14 @@ def cmd_run(root: Path) -> int:
     state = RunStore(root).load()
     run_id = state.get("run_id") or uuid.uuid4().hex[:12]
     runner = SubprocessRunner(plan.default_cli, run_id)
+    if sys.platform == "darwin":
+        # a sleeping Mac freezes agents mid-request; hold off idle sleep until this runner exits
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     result = RunEngine(root, plan, runner, run_id).run()
-    return 0 if result.get("status") == "completed" else 1
+    if result.get("status") != "completed":
+        return 1  # scratch stays: a continued task may still need what it left there
+    runner.clean_scratch()
+    return 0
 
 
 def cmd_status(root: Path) -> int:
@@ -170,8 +177,8 @@ def attach(root: Path, task_id: str) -> str:
         request, role, busy = RunEngine(root, plan, runner, state["run_id"], store).session_of(task_id)
     except KeyError:
         raise LaunchError(f"no task {task_id!r} with a role") from None
-    if busy:  # two writers would corrupt the session
-        raise LaunchError(f"{busy} is working in that session now; answer once it finishes, or use build-wheel reply")
+    if busy:  # the person's agent would work beside another of the role on the same instance
+        raise LaunchError(f"{busy} of the same role is working now; answer once it finishes, or use build-wheel reply")
     if request.cli != "pi":
         raise LaunchError(f"{task_id} runs on {request.cli}, whose sessions build_wheel doesn't resume; use build-wheel reply")
     try:

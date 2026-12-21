@@ -4,10 +4,11 @@ import threading
 import time
 import unittest
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 from build_wheel.activity import RunStore
-from build_wheel.graph import RunEngine, _fingerprint
+from build_wheel.graph import MessageStore, RunEngine, _fingerprint
 from build_wheel.models import Plan, out_dir, run_order
 from build_wheel.plan import plan_path, save_plan, set_role_runtime, template_plan
 from build_wheel.runner import (
@@ -266,7 +267,9 @@ class GraphTests(unittest.TestCase):
         for request in runner.requests:
             prompts.setdefault(request.task.id, []).append(request.prompt)
         self.assertEqual(["built" in prompt for prompt in prompts["c1"]], [True, True])  # the failed attempt doesn't count
-        self.assertNotIn("built", prompts["c2"][0])
+        new, earlier = prompts["c2"][0].split("Earlier messages")
+        self.assertNotIn("built", new)
+        self.assertIn("built", earlier)  # c2 runs in a fresh session, so it hears what c1 read
 
     def test_dropped_marker_lines_are_logged_with_the_reason(self):
         data = template_plan()
@@ -372,7 +375,7 @@ class GraphTests(unittest.TestCase):
         self.assertIn("first", prompts["c1"])
         self.assertNotIn("second", prompts["c1"])  # sent while c1 was already running
         self.assertIn("second", prompts["c2"])
-        self.assertNotIn("first", prompts["c2"])
+        self.assertNotIn("first", prompts["c2"].split("Earlier messages")[0])
 
     def test_tasks_the_coordinator_adds_depend_on_the_task_that_added_them(self):
         data = template_plan()
@@ -483,11 +486,30 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual([(item.task.id, item.role_name) for item in runner.requests], [("draw", "analyst"), ("draw", "audit")] * 3 + [("report", "qa")])
         work = [item for item in runner.requests if item.role_name == "analyst"]
-        self.assertEqual({item.session_id for item in work}, {"run1-analyst"})  # the same session revises its own work
+        self.assertEqual({item.session_id for item in work}, {"run1-analyst-draw"})  # the same session revises its own work
+        self.assertEqual(runner.requests[-1].session_id, "run1-qa-report")  # another task starts fresh
+        self.assertNotIn("manual/", runner.requests[1].prompt)  # a reviewer has no handoff folders of its own
         self.assertIn("axis label clipped", work[1].prompt)
         self.assertIn("check fonts", runner.requests[1].prompt)
         rounds = [event["detail"] for event in events if event["event"] == "review_round"]
         self.assertEqual(rounds, ["round 1: revise: axis label clipped", "round 2: revise: legend repeats", "round 3: pass"])
+
+    def test_a_revised_report_replaces_the_messages_of_earlier_review_rounds(self):
+        plan = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}])
+        analyst = plan.roles["analyst"]
+        plan.roles["analyst"] = replace(analyst, permissions=replace(analyst.permissions, contact=("coordinator",)))
+        say = 'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"%s"}'
+        runner = ScriptedRunner(
+            {
+                ("draw", "analyst"): [say % "136 rows", "fixed, no news", say % "156 rows"],
+                ("draw", "audit"): [VERDICT % ("revise", "a"), VERDICT % ("revise", "b"), VERDICT % ("pass", "")],
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            bodies = [item["body"] for item in MessageStore(root).load()]
+        self.assertEqual(bodies, ["156 rows"])
 
     def test_instances_of_a_role_work_side_by_side_when_their_task_write_paths_differ(self):
         reviewed = {"by": "audit"}
@@ -504,7 +526,7 @@ class ExtensionTests(unittest.TestCase):
             self.assertEqual(runner.most, most, writes)
             if most == 2:
                 sessions = {item.task.id: item.session_id for item in runner.requests if item.role_name == "analyst"}
-                self.assertEqual(sessions, {"draw": "run1-analyst", "model": "run1-analyst-2"})
+                self.assertEqual(sessions, {"draw": "run1-analyst-draw", "model": "run1-analyst-model"})
 
     def test_a_gate_starts_a_new_iteration_and_drops_results_it_overtook(self):
         plan = study_plan(
@@ -525,9 +547,11 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(state["iteration"], 2)
         self.assertEqual(state["iterations"][0]["reset"], ["check", "lock", "slow"])
         self.assertIn(("task_superseded", "slow"), [(event["event"], event["task"]) for event in events])
-        second_lock = [item for item in runner.requests if item.task.id == "lock"][1]
+        first_lock, second_lock = [item for item in runner.requests if item.task.id == "lock"]
         self.assertIn("iteration 2", second_lock.prompt)
         self.assertIn("replicates prior work", second_lock.prompt)
+        self.assertIn("cells/coordinator/out/lock.before-iteration-2/", second_lock.prompt)  # where its earlier outputs went
+        self.assertEqual((first_lock.session_id, second_lock.session_id), ("run1-coordinator-lock", "run1-coordinator-lock-i2"))
         second_slow = [item for item in runner.requests if item.task.id == "slow"][1]  # a compartment: the note, not the reason
         self.assertIn("use the 2018 wave", second_slow.prompt)
         self.assertNotIn("replicates prior work", second_slow.prompt)
