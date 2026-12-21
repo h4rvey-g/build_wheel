@@ -132,7 +132,8 @@ Optional fields:
   Keep the rounds inside one task, uncapped. A compartmented reviewer of
   several roles' work bridges their compartments; prefer a core reviewer there.
 - `gate: {"may_rerun_from": ["<upstream task>"], "approve": "human" | "auto"}`:
-  the task may send the work back, rerunning that task and everything after
+  the task must end with `BUILD_WHEEL_PASS` or `BUILD_WHEEL_RERUN`, or it fails.
+  It may send the work back, rerunning that task and everything after
   it. Compartments that run again see only the gate's `note`. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
   analysis plan is locked or results are seen.

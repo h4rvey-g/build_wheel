@@ -481,6 +481,7 @@ def study_plan(tasks: list[dict]) -> Plan:
 
 
 VERDICT = 'BUILD_WHEEL_REVIEW {"verdict":"%s","notes":"%s"}'
+PASS = 'BUILD_WHEEL_PASS {"reason":"novel"}'
 
 
 class ExtensionTests(unittest.TestCase):
@@ -551,7 +552,7 @@ class ExtensionTests(unittest.TestCase):
             ]
         )
         rerun = 'BUILD_WHEEL_RERUN {"from":"lock","reason":"replicates prior work","note":"use the 2018 wave"}'
-        runner = ScriptedRunner({"check": [rerun]}, delays={"slow": 0.4})
+        runner = ScriptedRunner({"check": [rerun, PASS]}, delays={"slow": 0.4})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             result = RunEngine(root, plan, runner, "run1").run()
@@ -570,6 +571,30 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("use the 2018 wave", second_slow.prompt)
         self.assertNotIn("replicates prior work", second_slow.prompt)
 
+    def test_a_gate_without_exactly_one_valid_decision_fails_instead_of_letting_the_work_through(self):
+        plan = study_plan(
+            [
+                {"id": "lock", "role": "coordinator", "prompt": "lock"},
+                {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["lock"], "gate": {"may_rerun_from": ["lock"], "approve": "auto"}},
+                {"id": "figures", "role": "analyst", "prompt": "draw", "depends_on": ["check"]},
+            ]
+        )
+        rerun = 'BUILD_WHEEL_RERUN {"from":"lock","reason":"not novel"}'
+        bad = {
+            'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"FAIL"} ' + rerun: "neither",  # one line, as the CHARLS validator wrote it
+            f"{PASS}\n{rerun}": "both",
+            rerun.replace("lock", "figures"): "not one of",
+        }
+        for output, problem in bad.items():
+            runner = ScriptedRunner({"check": [output, PASS]})
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+                failures = [event["detail"] for event in read_events(root) if event["event"] == "task_failed"]
+            self.assertEqual([item.task.id for item in runner.requests if item.task.id != "decide-check"], ["lock", "check", "check", "figures"])
+            self.assertEqual(len(failures), 1)
+            self.assertIn(problem, failures[0])
+
     def test_a_human_gate_waits_for_a_person_to_approve_or_reject_going_back(self):
         plan = study_plan(
             [
@@ -578,7 +603,7 @@ class ExtensionTests(unittest.TestCase):
             ]
         )
         for decision, runs in (("approve", ["lock", "check", "lock", "check"]), ("reject", ["lock", "check"])):
-            runner = ScriptedRunner({"check": ['BUILD_WHEEL_RERUN {"from":"lock","reason":"not novel"}']})
+            runner = ScriptedRunner({"check": ['BUILD_WHEEL_RERUN {"from":"lock","reason":"not novel"}', PASS]})
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "blocked")

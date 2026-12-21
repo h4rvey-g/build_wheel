@@ -309,7 +309,9 @@ limits. The rest is optional and composes freely:
   the deliverables in the out folder; the worker revises in its own session
   until the reviewer passes it, with no limit on rounds. Tasks that depend on
   this one wait for the pass.
-- `gate`: the task may send the work back to an upstream task. That task and
+- `gate`: the task ends with `BUILD_WHEEL_PASS` or `BUILD_WHEEL_RERUN`; with
+  neither, both, or a target it may not rerun, the task fails instead of
+  letting the work through. It may send the work back to an upstream task. That task and
   everything after it run again as the next iteration; superseded outputs are
   moved to `out/<task>.before-iteration-<n>`. Compartments that run again see
   only the gate's `note`, not which gate objected or why. With

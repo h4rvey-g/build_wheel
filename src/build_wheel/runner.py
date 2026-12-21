@@ -24,6 +24,7 @@ ESCALATE_PREFIX = "BUILD_WHEEL_ESCALATE "
 DECISION_PREFIX = "BUILD_WHEEL_DECISION "
 REVIEW_PREFIX = "BUILD_WHEEL_REVIEW "
 RERUN_PREFIX = "BUILD_WHEEL_RERUN "
+PASS_PREFIX = "BUILD_WHEEL_PASS "
 ASSIGN_PREFIX = "BUILD_WHEEL_ASSIGN "
 # Sized for the longest legitimate silent step (a full test suite, a long answer), not for noticing a hang fast:
 # killing a healthy agent throws its work away, while a late kill only costs waiting.
@@ -446,7 +447,9 @@ def prompt_for(
         )
     if task.gate:
         task_instruction += (
-            "\nIf the work so far must be redone, emit one line exactly in this form, naming one of "
+            "\nEnd with exactly one gate decision on its own line; without one the task fails. If the work stands:\n"
+            f'{PASS_PREFIX}{{"reason":"why the work stands"}}\n'
+            "If the work so far must be redone, name one of "
             f"{list(task.gate.may_rerun_from)}. That task and every task after it run again:\n"
             f'{RERUN_PREFIX}{{"from":"task-id","reason":"why the work must be redone","note":"what the tasks that run again are told"}}\n'
             "Compartmented tasks that run again see only the note, so give it what they need and nothing more.\n"

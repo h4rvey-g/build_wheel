@@ -18,6 +18,7 @@ from .plan import load_models, load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
     DECISION_PREFIX,
+    PASS_PREFIX,
     RERUN_PREFIX,
     REVIEW_PREFIX,
     AgentRequest,
@@ -633,13 +634,20 @@ class RunEngine:
         escalated = None if blocked else _stop_reason(result.output)
         if reviews and (reason := _stop_reason(reviews[-1].output)):
             escalated = f"reviewer {task.review.by}: {reason}"
-        rerun = first_marker(result.output, RERUN_PREFIX, "from") if task.gate and result.ok and not (blocked or escalated) else None
-        if rerun:
-            target, reason = rerun["from"], str(rerun.get("reason") or "").strip() or "no reason given"
-            note = str(rerun.get("note") or "").strip()
-            if target not in task.gate.may_rerun_from or target not in ancestors(self.tasks.values()).get(task_id, ()):
-                self._reject(task, (f"rerun target {target!r} is not one of {list(task.gate.may_rerun_from)} upstream of {task_id!r}",))
-                rerun = None
+        rerun = None
+        if task.gate and result.ok and not (blocked or escalated):
+            # a gate fails closed: a missing, malformed or contradictory decision must not let the work through
+            rerun, passed = first_marker(result.output, RERUN_PREFIX, "from"), first_marker(result.output, PASS_PREFIX, "reason")
+            problem = None
+            if bool(rerun) == bool(passed):
+                problem = f"gate gave {'both' if rerun else 'neither'} {PASS_PREFIX.strip()} and {RERUN_PREFIX.strip()}; it needs exactly one, on its own line"
+            elif rerun:
+                target, reason = rerun["from"], str(rerun.get("reason") or "").strip() or "no reason given"
+                note = str(rerun.get("note") or "").strip()
+                if target not in task.gate.may_rerun_from or target not in ancestors(self.tasks.values()).get(task_id, ()):
+                    problem = f"rerun target {target!r} is not one of {list(task.gate.may_rerun_from)} upstream of {task_id!r}"
+            if problem:
+                result, rerun = AgentResult(1, result.output, problem), None
         if result.ok or blocked or escalated:
             self.messages.mark_read(task.role, shown)  # a failed attempt is shown them again
         if rerun and task.gate.approve == "human":
