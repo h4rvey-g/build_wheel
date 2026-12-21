@@ -253,7 +253,7 @@ def render_header(view: RunView) -> Text:
     total = len(view.tasks)
     if view.status == "not started":
         model = view.plan.default_model or "default model"
-        text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model} · {view.plan.parallel} at once")
+        text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model}" + (f" · {view.plan.parallel} at once" if view.plan.parallel else ""))
     else:
         filled = round(16 * done / total) if total else 16
         text.append("  " + "█" * filled, "green")

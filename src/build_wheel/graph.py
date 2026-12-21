@@ -209,7 +209,7 @@ class RunEngine:
         return not any(covers(a, b) or covers(b, a) for other in busy for a in mine for b in self._writes(other))
 
     def _launch(self, state: GraphState) -> GraphState:
-        """Start every task whose dependencies are done, up to runtime.parallel, unless it conflicts with a running one."""
+        """Start every task whose dependencies are done, up to runtime.parallel if set, unless it conflicts with a running one."""
         if state["status"] == "running" and self.store.stop_requested():
             state["status"] = "stopped"  # start nothing new; the running tasks finish
         if self.proposal and (decision := self.store.take_decision()):
@@ -231,7 +231,7 @@ class RunEngine:
                 self._assign(state, unassigned)
             for task_id in ready:
                 task = self.tasks[task_id]
-                if len(busy) >= self.plan.parallel:
+                if self.plan.parallel and len(busy) >= self.plan.parallel:
                     break
                 if task.role is None or task_id in state["blocked"] or task.role in attending or not self._fits(task, busy):
                     continue
@@ -818,6 +818,8 @@ class RunEngine:
 
     def run(self) -> GraphState:
         self.store.activity.emit("run_started", detail=self.run_id)
-        with ThreadPoolExecutor(max_workers=self.plan.parallel) as self.pool:
+        # no limit: each role runs at most its instances, so that many workers always suffice
+        workers = self.plan.parallel or sum(role.instances for role in self.plan.roles.values())
+        with ThreadPoolExecutor(max_workers=workers) as self.pool:
             # langgraph 0.2 (allowed by pyproject) stops at 25 steps by default; each task takes two or three.
             return self.graph().invoke(self._state(), {"recursion_limit": 10_000})

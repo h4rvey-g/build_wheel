@@ -156,7 +156,7 @@ def template_plan() -> dict[str, Any]:
             "brief": "Replace this with the approved project brief.",
             "acceptance": ["Replace this with an observable acceptance check."],
         },
-        "runtime": {"cli": "pi", "model": None, "parallel": 3, "overrides": {}},
+        "runtime": {"cli": "pi", "model": None, "overrides": {}},
         "roles": roles,
         "tasks": [],
     }

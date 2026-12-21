@@ -246,7 +246,7 @@ write the real project; the integrator assembles the compartments' outputs.
 
 The runtime validates project-relative paths, makes writes readable, and
 rejects contacts that are not present in the plan. Tasks whose dependencies are
-done run in parallel, up to `runtime.parallel` (default 3); tasks that write a
+done run in parallel, with no limit unless `runtime.parallel` sets one; tasks that write a
 common project path take turns. A message is sure to be read only by a task
 that depends on the sender's task.
 

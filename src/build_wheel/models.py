@@ -283,7 +283,7 @@ class Plan:
     role_runtime: dict[str, dict[str, str | None]]
     roles: dict[str, Role]
     tasks: tuple[Task, ...]
-    parallel: int = 3
+    parallel: int | None = None  # most tasks at once; None: as many as the roles' instances and write paths allow
     version: int = 1
 
     @classmethod
@@ -307,9 +307,9 @@ class Plan:
         default_model = runtime.get("model")
         if default_model is not None and not isinstance(default_model, str):
             raise PlanError("runtime.model must be a string or null")
-        parallel = runtime.get("parallel", 3)
-        if type(parallel) is not int or parallel < 1:  # type(), because bool is an int
-            raise PlanError("runtime.parallel must be a whole number of at least 1")
+        parallel = runtime.get("parallel")
+        if parallel is not None and (type(parallel) is not int or parallel < 1):  # type(), because bool is an int
+            raise PlanError("runtime.parallel must be a whole number of at least 1, or left out for no limit")
         raw_overrides = runtime.get("overrides", {})
         if not isinstance(raw_overrides, dict):
             raise PlanError("runtime.overrides must be an object")
@@ -384,7 +384,7 @@ class Plan:
             "runtime": {
                 "cli": self.default_cli,
                 "model": self.default_model,
-                "parallel": self.parallel,
+                **({"parallel": self.parallel} if self.parallel else {}),
                 "overrides": self.role_runtime,
             },
             "roles": {name: role.to_dict() for name, role in self.roles.items()},

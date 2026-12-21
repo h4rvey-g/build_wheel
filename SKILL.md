@@ -41,8 +41,8 @@ the questions to the user are only about what the secret contains.
 3. Split the work as described under Splitting work, then propose one combined
    plan: brief, acceptance checks, default coding CLI/model, any role that
    needs another CLI, model, or thinking level (`runtime.overrides.<role>`:
-   `cli`, `model`, `thinking`), how many tasks may run at once
-   (`runtime.parallel`, default 3), roles, tasks with their interfaces,
+   `cli`, `model`, `thinking`), any cap on how many tasks run at once
+   (`runtime.parallel`, no limit by default), roles, tasks with their interfaces,
    dependencies, and contact edges.
 4. Show every role's prompt, paths, and contacts, every task's inputs and
    outputs, and name the core roles. Point out where each prompt carries the
@@ -90,7 +90,7 @@ directed and default-deny. Role names and task ids become folder names, so
 they contain no `/`. The coordinator is the only role that adds tasks, picks
 the role of tasks that have none, and decides how failed or escalated tasks go
 on. Tasks whose dependencies are done run in parallel, up to
-`runtime.parallel`; tasks that write a common project path take turns. A role
+`runtime.parallel` if set; tasks that write a common project path take turns. A role
 reads its inbox only when one of its tasks starts, so a message is sure to be
 read only by a task that depends on the sender's task. Write every ordering the
 plan relies on as a dependency.

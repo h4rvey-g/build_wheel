@@ -43,11 +43,12 @@ class TrackingRunner(FakeRunner):
         return self.by_task.get(request.task.id, AgentResult(0, "", ""))
 
 
-def parallel_plan(writes: dict[str, str], tasks: list[dict], parallel: int = 3) -> Plan:
+def parallel_plan(writes: dict[str, str], tasks: list[dict], parallel: int | None = None) -> Plan:
     """Compartmented roles named after what they write, without a coordinator."""
     data = template_plan()
     data["project"] = {"brief": "demo", "acceptance": ["works"]}
-    data["runtime"]["parallel"] = parallel
+    if parallel:
+        data["runtime"]["parallel"] = parallel
     data["roles"] = {name: {"prompt": name, "permissions": {"write": [path]}} for name, path in writes.items()}
     data["tasks"] = tasks
     return Plan.from_dict(data)
@@ -296,17 +297,15 @@ class GraphTests(unittest.TestCase):
             rejected = [event for event in read_events(root) if event["event"] == "marker_rejected"]
         self.assertEqual([(event["role"], event["task"]) for event in rejected], [("coordinator", "decide-first")])
 
-    def test_independent_tasks_run_at_once_up_to_the_parallel_limit(self):
-        plan = parallel_plan(
-            {"api": "src", "docs": "docs", "tests": "tests"},
-            [{"id": "a", "role": "api", "prompt": "a"}, {"id": "d", "role": "docs", "prompt": "d"}, {"id": "t", "role": "tests", "prompt": "t"}],
-            parallel=2,
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            runner = TrackingRunner()
-            result = RunEngine(Path(directory), plan, runner, "run1").run()
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(runner.most, 2)
+    def test_independent_tasks_all_run_at_once_unless_runtime_parallel_caps_them(self):
+        writes = {name: name for name in ("api", "docs", "tests", "web")}
+        tasks = [{"id": name, "role": name, "prompt": name} for name in writes]
+        for parallel, most in ((None, 4), (2, 2)):
+            with tempfile.TemporaryDirectory() as directory:
+                runner = TrackingRunner()
+                result = RunEngine(Path(directory), parallel_plan(writes, tasks, parallel), runner, "run1").run()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(runner.most, most, parallel)
 
     def test_tasks_that_share_a_role_or_a_write_path_never_overlap(self):
         plan = parallel_plan(

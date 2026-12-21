@@ -42,7 +42,8 @@ class PlanTests(unittest.TestCase):
     def test_parallel_must_be_a_whole_number_of_at_least_one(self):
         data = template_plan()
         data["project"] = {"brief": "demo", "acceptance": ["works"]}
-        self.assertEqual(Plan.from_dict(data).parallel, 3)
+        self.assertIsNone(Plan.from_dict(data).parallel)  # no limit
+        self.assertNotIn("parallel", Plan.from_dict(data).to_dict()["runtime"])
         for bad in (0, True, 2.5, "4"):
             data["runtime"]["parallel"] = bad
             with self.assertRaisesRegex(PlanError, "runtime.parallel"):
