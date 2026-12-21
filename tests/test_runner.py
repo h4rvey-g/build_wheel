@@ -14,7 +14,7 @@ from build_wheel.runner import (
     Message,
     SubprocessRunner,
     agent_steps,
-    assistant_text,
+    assistant_messages,
     final_error,
     parse_blocked,
     parse_messages,
@@ -186,9 +186,9 @@ class RunnerTests(unittest.TestCase):
         ]
         for records, expected in ((pi, ["from pi"]), (claude, ["from claude", "array"]), (codex, ["from codex", "from old codex"])):
             stdout = "\n".join(json.dumps(record) for record in records)
-            messages, _ = parse_messages(assistant_text(stdout), "frontend", ("backend",))
+            messages, _ = parse_messages("\n".join(assistant_messages(stdout)), "frontend", ("backend",))
             self.assertEqual([item.body for item in messages], expected)
-        self.assertEqual(assistant_text(marker % "plain"), marker % "plain")
+        self.assertEqual(assistant_messages(f"{marker % 'plain'}\nsecond line"), [f"{marker % 'plain'}\nsecond line"])
 
     def test_task_lines_from_other_roles_or_with_unknown_dependencies_are_rejected_with_a_reason(self):
         line = 'BUILD_WHEEL_TASK {"id":"t","role":"qa","prompt":"p","depends_on":["missing"]}'
@@ -274,6 +274,7 @@ class RunnerTests(unittest.TestCase):
                 root = Path(directory)
                 result = SubprocessRunner("pi", "run").run(request, role, root, root / ".build_wheel")
             self.assertEqual((result.exit_code, result.output.split("\nBUILD_WHEEL")[0]), expected)
+            self.assertEqual(result.report.split("\n")[0], expected[1].split("\n")[-1])  # its last message
             self.assertEqual(prompts[0], "work")
             self.assertTrue(all("Request timed out." in prompt and "Continue the current task" in prompt for prompt in prompts[1:]))
         self.assertIn("its last model request failed: Request timed out.", result.error)

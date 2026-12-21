@@ -48,6 +48,11 @@ def out_dir(role_name: str, task_id: str) -> str:
     return f"{cell(role_name)}/out/{task_id}"
 
 
+def report_file(task_id: str) -> str:
+    """The latest report of a task's agent, for the person watching; under the run folder, so core only."""
+    return f"{PLAN_DIR}/reports/{task_id}.md"
+
+
 def path_name(value: Any, what: str) -> str:
     """Role names and task ids become folder names in the cells."""
     if not isinstance(value, str) or not value.strip() or "/" in value or value in (".", ".."):

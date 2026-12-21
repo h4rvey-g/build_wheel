@@ -509,6 +509,26 @@ class ExtensionTests(unittest.TestCase):
         rounds = [event["detail"] for event in events if event["event"] == "review_round"]
         self.assertEqual(rounds, ["round 1: revise: axis label clipped", "round 2: revise: legend repeats", "round 3: pass"])
 
+    def test_the_last_report_of_a_task_is_kept_for_the_person_and_its_reviewer_reads_it(self):
+        plan = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}])
+
+        class Reporting(ScriptedRunner):
+            def run(self, request, role, project_root, runtime_dir):
+                result = super().run(request, role, project_root, runtime_dir)
+                rounds = sum(item.role_name == "analyst" for item in self.requests)
+                report = f"round {rounds}: figures drawn" if request.role_name == "analyst" else ""
+                return AgentResult(0, f"thinking aloud\n{report}" if report else result.output, "", report)
+
+        runner = Reporting({("draw", "audit"): [VERDICT % ("revise", "labels"), VERDICT % ("pass", "")]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            saved = (root / ".build_wheel/reports/draw.md").read_text()
+        self.assertEqual(saved, "round 2: figures drawn\n")
+        review = next(item for item in runner.requests if item.role_name == "audit")
+        self.assertIn("Their report:\nround 1: figures drawn", review.prompt)
+        self.assertNotIn("thinking aloud", review.prompt)
+
     def test_a_revised_report_replaces_the_messages_of_earlier_review_rounds(self):
         plan = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}])
         analyst = plan.roles["analyst"]
@@ -562,6 +582,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(state["iteration"], 2)
         self.assertEqual(state["iterations"][0]["reset"], ["check", "lock", "slow"])
         self.assertIn(("task_superseded", "slow"), [(event["event"], event["task"]) for event in events])
+        self.assertIn(("task_completed", "check", "passed: novel"), [(e["event"], e["task"], e["detail"]) for e in events])
         first_lock, second_lock = [item for item in runner.requests if item.task.id == "lock"]
         self.assertIn("iteration 2", second_lock.prompt)
         self.assertIn("replicates prior work", second_lock.prompt)

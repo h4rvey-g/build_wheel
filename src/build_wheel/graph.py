@@ -13,7 +13,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
-from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, task_problem
+from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, report_file, task_problem
 from .plan import load_models, load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
@@ -340,7 +340,8 @@ class RunEngine:
             out = self.project_root / out_dir(task.role, task.id)
             missing = [name for name in task.outputs if not (out / name).exists()]
             if missing:
-                return AgentResult(1, result.output, f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"), reviews, rounds
+                missing_error = f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"
+                return replace(result, exit_code=1, error=missing_error), reviews, rounds
         return result, reviews, rounds
 
     def _work(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
@@ -358,9 +359,14 @@ class RunEngine:
         outputs: list[str] = [result.output]
         reviews: list[AgentResult] = []
         round_number = 0
+
+        def ended(exit_code: int, error: str) -> AgentResult:
+            # every round's output, for the markers, and the latest round's report
+            return AgentResult(exit_code, "\n".join(outputs), error, result.report)
+
         while result.ok and not _stop_reason(result.output):
             round_number += 1
-            report = result.output.strip()[-REPORT_CHARS:] or "(no report)"
+            report = (result.report or result.output).strip()[-REPORT_CHARS:] or "(no report)"
             asked = Task(task.id, review.by, self._review_prompt(task, round_number, report))
             reviewer = effective_role(self.plan.roles[review.by], asked)
             # the reviewer sees the deliverables, and nothing else of the worker's cell
@@ -368,26 +374,25 @@ class RunEngine:
             verdict_request = self._request_for(asked, reviewer, asked.prompt, session=self._session(f"{review.by}-review", task.id))
             verdict_result = self._run_agent(replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [], control=True)), reviewer)
             reviews.append(verdict_result)
-            joined = "\n".join(outputs)
             if not verdict_result.ok:
-                return AgentResult(verdict_result.exit_code, joined, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews, outputs
+                return ended(verdict_result.exit_code, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews, outputs
             if _stop_reason(verdict_result.output):
-                return AgentResult(0, joined, ""), reviews, outputs  # the caller escalates the reviewer's reason
+                return ended(0, ""), reviews, outputs  # the caller escalates the reviewer's reason
             verdict = parse_review(verdict_result.output)
             if verdict is None:
-                return AgentResult(1, joined, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews, outputs
+                return ended(1, f"reviewer {review.by} gave no {REVIEW_PREFIX.strip()} verdict in round {round_number}"), reviews, outputs
             self.store.activity.emit(
                 "review_round", role=review.by, task=task.id, detail=f"round {round_number}: {verdict[0]}" + (f": {verdict[1]}" if verdict[1] else "")
             )
             if verdict[0] == "pass":
-                return AgentResult(0, joined, ""), reviews, outputs
+                return ended(0, ""), reviews, outputs
             if self.store.stop_requested():
-                return AgentResult(1, joined, f"stopped after review round {round_number}"), reviews, outputs
+                return ended(1, f"stopped after review round {round_number}"), reviews, outputs
             revision = replace(task, prompt=self._revision_prompt(task, round_number, verdict[1]))
             revision_request = replace(request, task=revision)
             result = self._run_agent(replace(revision_request, prompt=prompt_for(revision_request, role, [], [], self._inputs(task))), role)
             outputs.append(result.output)
-        return AgentResult(result.exit_code, "\n".join(outputs), result.error), reviews, outputs
+        return ended(result.exit_code, result.error), reviews, outputs
 
     def _review_prompt(self, task: Task, round_number: int, report: str) -> str:
         criteria = f"What to check:\n{task.review.prompt}\n\n" if task.review.prompt else ""
@@ -626,6 +631,10 @@ class RunEngine:
             self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="a rerun reset it while it ran")
             self._persist(state)
             return state
+        if result.report.strip():
+            report = self.project_root / report_file(task_id)
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(result.report.strip() + "\n")
         self._record_messages(rounds, task, role)
         if task.review:
             self._record_messages([review.output for review in reviews], replace(task, role=task.review.by), self.plan.roles[task.review.by])
@@ -634,7 +643,7 @@ class RunEngine:
         escalated = None if blocked else _stop_reason(result.output)
         if reviews and (reason := _stop_reason(reviews[-1].output)):
             escalated = f"reviewer {task.review.by}: {reason}"
-        rerun = None
+        rerun = passed = None
         if task.gate and result.ok and not (blocked or escalated):
             # a gate fails closed: a missing, malformed or contradictory decision must not let the work through
             rerun, passed = first_marker(result.output, RERUN_PREFIX, "from"), first_marker(result.output, PASS_PREFIX, "reason")
@@ -674,7 +683,8 @@ class RunEngine:
             )
             state.setdefault("completed", []).append(task_id)
             state["pending"] = [item for item in state.get("pending", []) if item != task_id]
-            self.store.activity.emit("task_completed", role=task.role, task=task.id)
+            detail = f"passed: {passed['reason']}" if passed else ""
+            self.store.activity.emit("task_completed", role=task.role, task=task.id, detail=detail)
         else:
             failure = f"escalated: {escalated}" if escalated else result.error or f"agent exited with status {result.exit_code}"
             self.failures[task_id] = self.failures.get(task_id, 0) + 1

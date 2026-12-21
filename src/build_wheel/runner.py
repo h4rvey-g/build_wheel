@@ -92,6 +92,7 @@ class AgentResult:
     exit_code: int
     output: str
     error: str
+    report: str = ""  # the agent's last message, which ends with its report on the task
 
     @property
     def ok(self) -> bool:
@@ -103,21 +104,27 @@ class AgentRunner(Protocol):
         ...
 
 
-def assistant_text(stdout: str) -> str:
-    """The agent's own words from a CLI's output, where the BUILD_WHEEL_* marker lines live.
+def assistant_messages(stdout: str) -> list[str]:
+    """Each message the agent wrote, in order: its own words, where the BUILD_WHEEL_* marker lines live.
 
     `pi --mode json` and `codex exec --json` print JSONL events and `claude --output-format json` prints
     one result object, so markers sit inside JSON strings. Prompt echoes and tool output are skipped, so
     the example markers in the prompt or a file's contents can't pose as the agent. Non-JSON lines pass
-    through unchanged for plain-text CLIs.
+    through unchanged for plain-text CLIs, a run of them as one message.
     """
     texts: list[str] = []
+    plain = False  # whether the last message is plain text, which the next plain line continues
     for line in stdout.splitlines():
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError:
-            texts.append(line)
+            if plain:
+                texts[-1] += "\n" + line
+            else:
+                texts.append(line)
+            plain = True
             continue
+        plain = False
         for record in parsed if isinstance(parsed, list) else [parsed]:  # some claude versions print an array
             if not isinstance(record, dict):
                 continue
@@ -126,10 +133,12 @@ def assistant_text(stdout: str) -> str:
             if record.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":  # pi
                 content = message.get("content")
                 blocks = content if isinstance(content, list) else []
-                texts.extend(
-                    block["text"]
-                    for block in blocks
-                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+                texts.append(
+                    "\n".join(
+                        block["text"]
+                        for block in blocks
+                        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+                    )
                 )
             elif record.get("type") == "result" and isinstance(record.get("result"), str):  # claude
                 texts.append(record["result"])
@@ -137,7 +146,7 @@ def assistant_text(stdout: str) -> str:
                 text = item.get("text") or item.get("message")
                 if isinstance(text, str):
                     texts.append(text)
-    return "\n".join(texts)
+    return [text for text in texts if text.strip()]  # a tool call alone leaves an empty message
 
 
 BRIEF_KEYS = ("command", "code", "pattern", "query", "url", "path", "file_path")  # the tool argument that says most
@@ -694,12 +703,12 @@ class SubprocessRunner:
             for event, detail in agent_steps(line):
                 activity.emit(event, role=request.role_name, task=request.task.id, detail=detail)
 
-        texts: list[str] = []
+        messages: list[str] = []
         try:
             for attempt in range(CONTINUES + 1):
                 command, environment = self.sandboxed(request, role, project_root, runtime_dir)
                 exit_code, stdout, stderr = run_until_idle(command, project_root, environment, IDLE_TIMEOUT, on_line=show_steps)
-                texts.append(assistant_text(stdout))
+                messages += assistant_messages(stdout)
                 error = final_error(stdout) if exit_code == 0 else None
                 if not error or attempt == CONTINUES:
                     break
@@ -708,12 +717,14 @@ class SubprocessRunner:
                 )
                 request = replace(request, prompt=f"Your last model request failed: {error}\nContinue the current task from where you left off, then end with your report.")
         except OSError as exc:
-            return AgentResult(127, "\n".join(texts), str(exc))
+            return AgentResult(127, "\n".join(messages), str(exc), messages[-1] if messages else "")
         if exit_code is None:
-            return AgentResult(124, "\n".join(texts), f"no output for {IDLE_TIMEOUT // 60} minutes, stopped as stalled")
-        if error:
-            return AgentResult(1, "\n".join(texts), f"its last model request failed: {error}")
-        return AgentResult(exit_code, "\n".join(texts), stderr.strip()[-500:])
+            error = f"no output for {IDLE_TIMEOUT // 60} minutes, stopped as stalled"
+        elif error:
+            exit_code, error = 1, f"its last model request failed: {error}"
+        else:
+            error = stderr.strip()[-500:]
+        return AgentResult(124 if exit_code is None else exit_code, "\n".join(messages), error, messages[-1] if messages else "")
 
 
 def run_until_idle(

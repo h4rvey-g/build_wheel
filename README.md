@@ -175,33 +175,35 @@ activity with the reason. `status` reports a run whose runner process died as
 `prepare` and `resume` remain as aliases of `check` and `start`.
 
 `tui` is one screen: the run order on the left, details for the selected row
-on the right, and activity by task at the bottom. `r` switches the left
-side between the run order and the roles: each role's working instances, paths,
-who it messages and hears from, the reviews it does or gets,
-the work it may send back, and its tasks. The `project` row
-shows the plan check (the core roles, project roles in the core, a coordinator
-prompt that still lacks this job's confidentiality task, compartments that can
-reach run metadata or message each other, reviewers that see more than one compartment, outputs no
-task takes, contact edges that may never deliver, paths two roles can write,
-roles that can read `.env`), the acceptance checks, and the brief. A task row
-shows its dependencies, inputs and outputs, permissions, inbox, last error or
-blocker, and prompt.
+on the right, and that row's activity at the bottom. Each task in the run order
+has a number, and the numbers it waits for follow its name, coloured by their
+status (`←3 4`); on the selected task, `↑` marks the tasks it waits for and `↓`
+the ones waiting for it. `r` switches the left side between the run order and
+the roles: each role's working instances, paths, who it messages and hears
+from, the reviews it does or gets, the work it may send back, and its tasks.
+The `project` row shows the plan check (the core roles, project roles in the
+core, a coordinator prompt that still lacks this job's confidentiality task,
+compartments that can reach run metadata or message each other, reviewers that
+see more than one compartment, outputs no task takes, contact edges that may
+never deliver, paths two roles can write, roles that can read `.env`), the
+acceptance checks, and the brief.
 
-**Activity** shows one collapsed row per task. Blockers, pending approvals and
-failures come first, then active work, then history. Each group is ordered by
-latest update. `Deciding` means the coordinator is handling an escalation;
-`Needs you` means a person has to act, `Answering` that you have its session
-open, and `Answered` that your answer is in. A tool error alone doesn't fail a
-task. The TUI rings and notifies when a task starts waiting for you.
+Select a task to see its **Result** above the plan. It shows blockers, review
+and gate decisions, and which declared outputs exist, with file sizes or item
+counts for folders. The worker's final report comes before its messages and
+review history. The runner saves the latest report in
+`.build_wheel/reports/<task>.md`. For older runs the TUI shows an excerpt from
+the activity log instead. While a task waits to rerun, the previous attempt
+is labelled as such. The plan below lists dependencies, inputs and outputs,
+permissions, inbox and prompt.
 
-- Press `l` to focus Activity. Use ↑/↓ to select a row and preview its latest
-  events on the right. Long lines wrap in the preview.
-- `Space` expands or collapses a task's timeline, newest event first. It
-  includes tool calls, reviews, retries, coordinator decisions and messages
-  with the task that will read them. New events preserve your selection.
-- `f` filters to the highlighted actor or the role selected on the left.
-  Press `f` again to show all roles. `Esc` folds the timelines and returns
-  to the left pane.
+**Activity** shows up to 200 events for the selected row, newest first: a task's tool
+calls, notes, errors, reviews, retries, messages, and the coordinator's
+decisions on it; a role's events and the messages it got; on the `project` row,
+the run's own events and the coordinator's assignments. A tool error alone
+doesn't fail a task. The TUI rings and notifies when a task starts waiting for
+you. Press `l` to focus Activity and ↑/↓ to show an event in full on the right;
+new events keep your place. `Esc` returns to the left side.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
 `a` approve or `n` reject a proposed rerun, `t` answer the selected (or

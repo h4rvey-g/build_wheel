@@ -10,7 +10,7 @@ from build_wheel.models import Plan
 from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
 from textual.screen import ModalScreen
 
-from build_wheel.tui import BuildWheelApp, _pi_models, activity_entries, load_view, render_header, render_role, render_task, role_rows, task_rows
+from build_wheel.tui import BuildWheelApp, _event_line, _pi_models, activity_events, load_view, render_header, render_role, render_task, role_rows, task_rows
 
 # the user's own ~/.build_wheel/models.json stays out of the tests
 mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
@@ -45,8 +45,8 @@ RUNNING = dict(
 )
 
 
-def render_activity(view, role=None) -> str:
-    return "\n".join(entry.line.plain for entry in activity_entries(view, role))
+def render_activity(view, selected) -> str:
+    return "\n".join(_event_line(view, view.events[index]).plain for index in activity_events(view, selected))
 
 
 def runner(alive: bool):
@@ -62,74 +62,72 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(view.status, "running")
         self.assertEqual([(item.task.id, item.status) for item in view.tasks], [("build", "done"), ("review", "running"), ("report", "queued")])
         self.assertIn("● review · integrator · 1m00s", render_header(view).plain)
-        review, build = activity_entries(view)
-        self.assertEqual((review.key, build.key), ("review", "build"))
-        self.assertIn("Running", review.line.plain)
-        self.assertIn("11s · 1 message", build.line.plain)
-        # only the label takes the phase colour; the rest of the row keeps the default
-        self.assertEqual((build.line.style, [s.style for s in build.line.spans if "11s" in build.line.plain[s.start : s.end]]), ("", []))
-        self.assertEqual(build.steps, [2, 1, 0])
-        self.assertIn("built and tested", render_activity(view, role="coordinator"))
-        self.assertNotIn("built and tested", render_activity(view, role="integrator"))
+        self.assertEqual((activity_events(view, "build"), activity_events(view, "review")), ([2, 1, 0], [3]))  # newest first
+        self.assertIn("built and tested", render_activity(view, "role:coordinator"))  # a role's activity has what it got
+        self.assertNotIn("built and tested", render_activity(view, "role:integrator"))
         self.assertIn("qa (no later task sure to read it)", render_task(view, "report").plain)  # no qa task depends on report
 
-    def test_activity_groups_steps_by_task_and_filters_to_one_actor(self):
+    def test_activity_shows_the_events_of_the_selected_task_role_or_run(self):
         steps = [
             {"time": 11, "event": "agent_tool", "role": "qa", "task": "build", "detail": "bash pytest"},
             {"time": 23, "event": "agent_text", "role": "integrator", "task": "review", "detail": "looking"},
             {"time": 24, "event": "agent_error", "role": "qa", "task": "review", "detail": "bash failed: exit 1"},
             {"time": 25, "event": "agent_tool", "role": "coordinator", "task": "assign", "detail": "read plan"},
+            {"time": 26, "event": "task_failed", "role": "integrator", "task": "review", "detail": "escalated: need units"},
+            {"time": 27, "event": "decision_requested", "role": "coordinator", "task": "review"},
+            {"time": 28, "event": "agent_tool", "role": "coordinator", "task": "decide-review", "detail": "read spec"},
         ]
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
             root = Path(directory)
             make_project(root, state=RUNNING["state"], events=sorted([*RUNNING["events"], *steps], key=lambda e: e["time"]))
             view = load_view(root)
-        entries = {entry.key: entry for entry in activity_entries(view)}
-        self.assertEqual(list(entries), ["review", "assign", "build"])  # active before newer history
-        self.assertEqual((entries["build"].live, entries["review"].live), (False, True))
-        self.assertIn("1 step · 1 message", entries["build"].line.plain)
-        self.assertIn("Tool error: bash failed: exit 1", entries["review"].line.plain)
-        self.assertFalse(entries["review"].attention)  # a tool error doesn't stop the task
-        self.assertIn("read plan", entries["assign"].line.plain)
-        filtered = activity_entries(view, role="qa")
-        self.assertEqual(filtered[0].steps, [6])  # reviewer steps, without the integrator's
+        self.assertEqual(view.tasks[1].status, "deciding")
+        review = render_activity(view, "review").splitlines()
+        # the reviewer's steps and the coordinator's decision on it, newest first; nothing of other tasks
+        self.assertIn("coordinator · tool: read spec", review[0])
+        self.assertIn("qa · error: bash failed: exit 1", review[-3])
+        self.assertTrue(review[-1].endswith("integrator started review"))
+        self.assertNotIn("pytest", "\n".join(review))
+        self.assertIn("bash pytest", render_activity(view, "build"))
+        self.assertTrue(render_activity(view, "project").splitlines()[0].endswith("coordinator · tool: read plan"))
+        self.assertIn("bash pytest", render_activity(view, "role:qa"))
+        self.assertNotIn("looking", render_activity(view, "role:qa"))
 
-    def test_activity_pins_blockers_and_tracks_decisions_and_retries_in_the_same_row(self):
-        events = [
-            *RUNNING["events"],
-            {"time": 23, "event": "task_failed", "role": "integrator", "task": "review", "detail": "escalated: need units"},
-            {"time": 24, "event": "decision_requested", "role": "coordinator", "task": "review"},
-            {"time": 25, "event": "agent_tool", "role": "coordinator", "task": "decide-review", "detail": "read spec"},
-        ]
+    def test_run_order_includes_the_work_the_coordinator_added_before_a_retry(self):
+        state = {
+            **RUNNING["state"],
+            "dynamic_tasks": [{"id": "repair", "role": "qa", "prompt": "fix", "depends_on": ["build"]}],
+            "added_depends": {"review": ["build", "repair"]},
+        }
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
             root = Path(directory)
-            make_project(root, state=RUNNING["state"], events=events)
+            make_project(root, state=state)
             view = load_view(root)
-            review, _ = activity_entries(view)
-            self.assertEqual(view.tasks[1].status, "deciding")
-            self.assertIn("Deciding", review.line.plain)
-            self.assertIn("read spec", review.line.plain)
-            self.assertEqual(review.steps, [6, 5, 4, 3])
-            self.assertTrue(review.live)
-            self.assertFalse(review.attention)
-            self.assertIn("Deciding", render_activity(view, "integrator"))
-            self.assertNotIn("read spec", render_activity(view, "integrator"))
-            view.events.extend([
-                {"time": 26, "event": "decision_retry", "role": "coordinator", "task": "review", "detail": "use mm"},
-                {"time": 27, "event": "task_started", "role": "integrator", "task": "review", "instance": 2},
-                {"time": 28, "event": "task_blocked", "role": "coordinator", "task": "report", "detail": "confirm access"},
-                {"time": 29, "event": "agent_text", "role": "integrator", "task": "review", "detail": "checking units"},
-            ])
-            blocked, review, _ = activity_entries(view)
-            self.assertEqual(blocked.key, "report")
-            self.assertTrue(blocked.attention)
-            self.assertIn("Needs you", blocked.line.plain)
-            self.assertIn("integrator#2", review.line.plain)
-            self.assertIn("checking units · 2 attempts", review.line.plain)
-            self.assertNotIn("Failed", review.line.plain)
-            self.assertEqual(review.steps, [10, 8, 7, 6, 5, 4, 3])
-            view.proposal = {"gate": "report", "from": "review"}
-            self.assertIn("Approval", activity_entries(view)[0].line.plain)
+        rows = {key: [cell.plain for cell in cells] for key, cells in task_rows(view, "review")}
+        self.assertEqual(list(rows), ["project", "build", "repair", "review", "report"])
+        self.assertEqual(rows["review"][3], "←1 2")
+        self.assertEqual(rows["repair"][1], "↑2")
+        self.assertIn("needs        ✓ build  ○ repair", render_task(view, "review").plain)
+
+    def test_retry_does_not_show_an_old_report_or_error_as_the_current_result(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            report = root / ".build_wheel/reports/review.md"
+            report.parent.mkdir()
+            report.write_text("old report")
+            os.utime(report, (23, 23))
+            events = [
+                *RUNNING["events"],
+                {"time": 24, "event": "task_failed", "task": "review", "detail": "old error"},
+                {"time": 25, "event": "task_started", "task": "review"},
+                {"time": 26, "event": "agent_text", "task": "review", "role": "integrator", "detail": "trying again"},
+            ]
+            make_project(root, events=events, plan=False)
+            detail = render_task(load_view(root), "review").plain
+        self.assertIn("trying again", detail)
+        self.assertNotIn("old report", detail)
+        self.assertNotIn("old error", detail)
 
     def test_dead_runner_is_reported_instead_of_running(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -154,11 +152,10 @@ class ViewTests(unittest.TestCase):
             view = load_view(root)
         self.assertEqual(view.tasks[0].status, "blocked")
         self.assertIn("build needs: log in to CHARLS", render_header(view).plain)
-        self.assertIn("blocked on   log in to CHARLS", render_task(view, "build").plain)
+        self.assertIn("needs you    log in to CHARLS", render_task(view, "build").plain)
         self.assertIn("manual files .build_wheel/cells/qa/manual/build/", render_task(view, "build").plain)
-        self.assertIn("Needs you", render_activity(view))
-        self.assertIn("log in to CHARLS", render_activity(view))
-        self.assertEqual(activity_entries(view)[0].steps, [2, 1, 0])
+        self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view, "build"))
+        self.assertEqual(activity_events(view, "build"), [2, 1, 0])
 
     def test_a_person_answering_keeps_the_task_waiting_until_their_answer_lands(self):
         blocked = [
@@ -167,14 +164,13 @@ class ViewTests(unittest.TestCase):
             {"time": 30, "event": "user_attached", "role": "user", "task": "build", "detail": "answering in its session"},
         ]
         answered = {"time": 40, "event": "user_reply", "role": "user", "task": "build", "detail": "answered in its session"}
-        for events, status, label in ((blocked, "blocked", "Answering"), ([*blocked, answered], "queued", "Answered")):
+        for events, status, line in ((blocked, "blocked", "you opened build's session"), ([*blocked, answered], "queued", "you replied on build")):
             with tempfile.TemporaryDirectory() as directory, runner(alive=True):
                 root = Path(directory)
                 make_project(root, state={"status": "running", "run_id": "r1", "completed": [], "started_at": 0}, events=events)
                 view = load_view(root)
             self.assertEqual(view.tasks[0].status, status)
-            self.assertIn(label, render_activity(view))
-            self.assertIn("build", render_activity(view, "qa"))  # the worker's filter keeps the person's answer
+            self.assertIn(line, render_activity(view, "build").splitlines()[0])
         self.assertIn("you replied  answered in its session", render_task(view, "build").plain)
 
     def test_task_detail_shows_its_interface(self):
@@ -188,10 +184,34 @@ class ViewTests(unittest.TestCase):
             ]
             save_plan(plan_path(root), Plan.from_dict(data))
             view = load_view(root)
-        self.assertIn("delivers     table.csv: one row per site, mmHg", render_task(view, "build").plain)
-        detail = render_task(view, "report").plain
-        self.assertIn("needs        ○ build", detail)
-        self.assertIn("takes        table.csv from build", detail)
+            self.assertIn("Result  not run yet", render_task(view, "build").plain)
+            self.assertIn("delivers     table.csv: one row per site, mmHg", render_task(view, "build").plain)
+            detail = render_task(view, "report").plain
+            self.assertIn("needs        ○ build", detail)
+            self.assertIn("takes        table.csv from build", detail)
+            # once it ran: its deliverables, the messages it sent and its agent's report
+            out = root / ".build_wheel/cells/qa/out/build"
+            out.mkdir(parents=True)
+            (out / "table.csv").write_text("site,mmHg\n" * 200)
+            (root / ".build_wheel/reports").mkdir()
+            (root / ".build_wheel/reports/build.md").write_text('Built the table; 3 checks pass.\nBUILD_WHEEL_MESSAGE {"to":"coordinator"}\n')
+            make_project(
+                root,
+                state={"status": "running", "run_id": "r1", "completed": ["build"], "started_at": 0},
+                events=[
+                    {"time": 10, "event": "task_started", "role": "qa", "task": "build"},
+                    {"time": 20, "event": "message_sent", "role": "qa", "task": "build", "to": "coordinator", "detail": "table ready"},
+                    {"time": 21, "event": "task_completed", "role": "qa", "task": "build"},
+                ],
+                plan=False,
+            )
+            done = render_task(load_view(root), "build").plain
+        self.assertIn("delivered    ✓ table.csv  2.0 KB\n             in .build_wheel/cells/qa/out/build/", done)
+        self.assertIn("sent         qa → coordinator: table ready", done)
+        self.assertIn("Built the table; 3 checks pass.", done)
+        self.assertNotIn("BUILD_WHEEL_MESSAGE", done)
+        self.assertLess(done.index("Report"), done.index("sent         "))
+        self.assertLess(done.index("Report"), done.index("Plan"))  # the outcome before the plan
 
     def test_roles_page_shows_instances_reviews_gates_and_unassigned_work(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
@@ -215,6 +235,18 @@ class ViewTests(unittest.TestCase):
                 plan=False,
             )
             view = load_view(root, now=30)
+            make_project(
+                root,
+                state={"status": "completed", "completed": ["draw", "check"]},
+                events=[
+                    {"time": 31, "event": "task_started", "role": "qa", "task": "check"},
+                    {"time": 32, "event": "task_completed", "role": "qa", "task": "check", "detail": "passed: verified"},
+                ],
+                plan=False,
+            )
+            finished = load_view(root)
+        self.assertIn("gate         passed: verified", render_task(finished, "check").plain)
+        self.assertIn("qa finished check: passed: verified", render_activity(finished, "check"))
         rows = {key: [cell.plain for cell in cells] for key, cells in role_rows(view)}
         self.assertEqual(rows["role:analyst"], ["●", "analyst", "1/2", "0/1 tasks"])
         self.assertEqual(rows["role:qa"][0], "●")  # reviewing draw
@@ -226,8 +258,13 @@ class ViewTests(unittest.TestCase):
         self.assertIn("reviews      draw", qa)
         self.assertIn("sends back   check → draw", qa)
         tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
-        self.assertEqual(tasks["draw"][2:], ["⟲1 20s", "analyst#2"])
-        self.assertEqual(tasks["survey"][3], "—")
+        self.assertEqual(tasks["draw"][1:], ["1", "draw", "", "⟲1 20s", "analyst#2"])
+        self.assertEqual(tasks["check"][3], "←1")  # waits for row 1
+        self.assertEqual(tasks["survey"][5], "—")
+        around = {key: cells[1].plain for key, cells in task_rows(view, "check")}
+        self.assertEqual(around, {"project": "", "draw": "↑1", "survey": "2", "check": "3"})
+        self.assertEqual(task_rows(view, "draw")[3][1][1].plain, "↓3")
+        self.assertIn("review       qa asked for changes in round 1", render_task(view, "draw").plain)
         self.assertIn("⟲ round 1: revise: clipped", render_task(view, "draw").plain)
         self.assertIn("no role yet", render_task(view, "survey").plain)
 
@@ -264,18 +301,14 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(120, 40)) as pilot:
                 self.assertEqual(app.selected, "review")
                 tree = app.query_one("#activity")
-                self.assertEqual([node.data for node in tree.root.children], ["review", "build"])
+                self.assertEqual([node.data for node in tree.root.children], [3])  # review's events only
                 with (root / ".build_wheel" / "activity.jsonl").open("a") as log:
                     log.write('\n{"time": 23, "event": "agent_tool", "role": "integrator", "task": "review", "detail": "git diff"}\n')
                 app.refresh_view()
-                group = tree.root.children[0]
-                self.assertFalse(group.is_expanded)
-                self.assertIn("git diff", group.label.plain)
-                await pilot.press("l", "space")
-                self.assertTrue(group.is_expanded)
-                self.assertIn("git diff", group.children[0].label.plain)
-                await pilot.press("space", "escape")
-                self.assertFalse(group.is_expanded)
+                self.assertEqual([node.data for node in tree.root.children], [4, 3])
+                self.assertIn("git diff", tree.root.children[0].label.plain)
+                self.assertIn("Activity · review · 2 events", str(tree.border_title))
+                await pilot.press("l", "escape")
                 self.assertTrue(app.query_one("#tasks").has_focus)
                 self.assertFalse(app.check_action("start", ()))
                 self.assertFalse(app.check_action("edit", ()))
@@ -300,7 +333,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             app = BuildWheelApp(root)
             async with app.run_test(size=(80, 24)) as pilot:
                 tree = app.query_one("#activity")
-                await pilot.press("l", "space", "down")
+                await pilot.press("l")
                 self.assertEqual(tree.cursor_node.data, 4)
                 self.assertIn("--verbose", str(app.query_one("#detail-body").render()))
                 self.assertLessEqual(tree.virtual_size.width, tree.size.width)
@@ -308,30 +341,29 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     log.write("\n" + json.dumps({**tool, "time": 24, "detail": "new output"}) + "\n")
                 app.refresh_view()
                 await pilot.pause()
-                self.assertEqual(tree.cursor_node.data, 4)
+                self.assertEqual(tree.cursor_node.data, 4)  # the place being read stays
                 self.assertIn("--verbose", str(app.query_one("#detail-body").render()))
                 self.assertIn("new output", tree.root.children[0].label.plain)
-                await pilot.press("escape")
-                self.assertFalse(tree.root.children[0].is_expanded)
-                self.assertEqual(app.selected, "review")
-                await pilot.press("l", "down", "space", "down", "down")
+                await pilot.press("escape", "up", "l", "down")  # build's events: the message it sent
+                self.assertEqual(app.selected, "build")
                 self.assertIn("qa → coordinator: built and tested  (read at #3 report)", str(app.query_one("#detail-body").render()))
 
-    async def test_activity_filter_uses_highlighted_actor_and_can_be_cleared(self):
+    async def test_activity_and_the_dependency_marks_follow_the_selection(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
             root = Path(directory)
             make_project(root, **RUNNING)
             app = BuildWheelApp(root)
-            async with app.run_test(size=(100, 30)) as pilot:
-                tree = app.query_one("#activity")
-                await pilot.press("l", "down", "f")  # build (qa), not the active review in the left pane
-                self.assertEqual([node.data for node in tree.root.children], ["build"])
-                self.assertIn("qa only", str(tree.border_title))
-                await pilot.press("f")
-                self.assertEqual([node.data for node in tree.root.children], ["review", "build"])
-                self.assertEqual(tree.cursor_node.data, "build")
-                await pilot.press("escape", "f")
-                self.assertEqual([node.data for node in tree.root.children], ["review"])
+            async with app.run_test(size=(120, 30)) as pilot:
+                tree, table = app.query_one("#activity"), app.query_one("#tasks")
+                self.assertEqual([table.get_cell(key, "number").plain for key in ("build", "review", "report")], ["↑1", "2", "↓3"])
+                await pilot.press("up")
+                self.assertEqual([node.data for node in tree.root.children], [2, 1, 0])
+                self.assertEqual([table.get_cell(key, "number").plain for key in ("build", "review", "report")], ["1", "↓2", "3"])
+                await pilot.press("up")  # the project row: the run's own events
+                self.assertIn("Activity · run", str(tree.border_title))
+                await pilot.press("r", "down")  # coordinator: what it got
+                self.assertIn("Activity · coordinator", str(tree.border_title))
+                self.assertIn("built and tested", tree.root.children[0].label.plain)
 
     async def test_r_switches_to_the_roles_page_and_a_proposed_rerun_takes_two_presses_to_approve(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
