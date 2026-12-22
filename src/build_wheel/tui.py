@@ -325,19 +325,17 @@ def _project_mark(view: RunView) -> Text:
     return Text("⚠", "yellow") if "warning" in levels else Text("◆", "cyan")
 
 
-TASK_COLUMNS = ("mark", "number", "task", "after", "time", "role")  # role goes last: the column a narrow list loses
+TASK_COLUMNS = ("mark", "number", "task", "time", "role")  # role goes last: the column a narrow list loses
 
 
 def task_rows(view: RunView, selected: str | None = None) -> list[tuple[str, tuple[Text, ...]]]:
-    """Rows of (mark, number, task, the numbers it waits for, time, role), led by the project row.
+    """Rows of (mark, number, task, time, role), led by the project row.
 
-    The numbers a task waits for take their status colour. Beside the selected task's number nothing changes; ↑ marks
-    the tasks it waits for and ↓ the ones that wait for it.
+    Beside the selected task's number, ↑ marks its direct upstream tasks and ↓ marks its direct dependents.
     """
     numbers = {item.task.id: position for position, item in enumerate(view.tasks, 1)}
-    colors = {item.task.id: TASK_STYLE[item.status][1] for item in view.tasks}
     chosen = next((item.task for item in view.tasks if item.task.id == selected), None)
-    rows = [("project", (_project_mark(view), Text(""), Text("project", "bold cyan"), Text(""), Text(""), Text("plan check · brief", "dim")))]
+    rows = [("project", (_project_mark(view), Text(""), Text("project", "bold cyan"), Text(""), Text("plan check · brief", "dim")))]
     for item in view.tasks:
         symbol, color = TASK_STYLE[item.status]
         elapsed = Text(justify="right")
@@ -352,11 +350,7 @@ def task_rows(view: RunView, selected: str | None = None) -> list[tuple[str, tup
         elif chosen and chosen.id in item.task.depends_on:
             relation = "↓"
         number = Text(justify="right").append(relation, "bold cyan").append(str(numbers[item.task.id]), "bold cyan" if relation else "dim")
-        after = Text("←", "dim") if item.task.depends_on else Text()
-        for dependency in sorted((name for name in item.task.depends_on if name in numbers), key=numbers.get):
-            after.append(f"{numbers[dependency]} ", colors[dependency])
-        after.rstrip()
-        rows.append((item.task.id, (Text(symbol, color), number, Text(item.task.id), after, elapsed, Text(_worker(item), "dim"))))
+        rows.append((item.task.id, (Text(symbol, color), number, Text(item.task.id), elapsed, Text(_worker(item), "dim"))))
     return rows
 
 

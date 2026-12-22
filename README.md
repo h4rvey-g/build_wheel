@@ -176,8 +176,7 @@ activity with the reason. `status` reports a run whose runner process died as
 
 `tui` is one screen: the run order on the left, details for the selected row
 on the right, and that row's activity at the bottom. Each task in the run order
-has a number, and the numbers it waits for follow its name, coloured by their
-status (`←3 4`); on the selected task, `↑` marks the tasks it waits for and `↓`
+has a number; on the selected task, `↑` marks the tasks it waits for and `↓`
 the ones waiting for it. `r` switches the left side between the run order and
 the roles: each role's working instances, paths, who it messages and hears
 from, the reviews it does or gets, the work it may send back, and its tasks.

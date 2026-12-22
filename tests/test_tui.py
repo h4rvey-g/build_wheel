@@ -105,7 +105,7 @@ class ViewTests(unittest.TestCase):
             view = load_view(root)
         rows = {key: [cell.plain for cell in cells] for key, cells in task_rows(view, "review")}
         self.assertEqual(list(rows), ["project", "build", "repair", "review", "report"])
-        self.assertEqual(rows["review"][3], "←1 2")
+        self.assertNotIn("←", " ".join(rows["review"]))
         self.assertEqual(rows["repair"][1], "↑2")
         self.assertIn("needs        ✓ build  ○ repair", render_task(view, "review").plain)
 
@@ -258,9 +258,9 @@ class ViewTests(unittest.TestCase):
         self.assertIn("reviews      draw", qa)
         self.assertIn("sends back   check → draw", qa)
         tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
-        self.assertEqual(tasks["draw"][1:], ["1", "draw", "", "⟲1 20s", "analyst#2"])
-        self.assertEqual(tasks["check"][3], "←1")  # waits for row 1
-        self.assertEqual(tasks["survey"][5], "—")
+        self.assertEqual(tasks["draw"][1:], ["1", "draw", "⟲1 20s", "analyst#2"])
+        self.assertNotIn("←", " ".join(tasks["check"]))
+        self.assertEqual(tasks["survey"][4], "—")
         around = {key: cells[1].plain for key, cells in task_rows(view, "check")}
         self.assertEqual(around, {"project": "", "draw": "↑1", "survey": "2", "check": "3"})
         self.assertEqual(task_rows(view, "draw")[3][1][1].plain, "↓3")
