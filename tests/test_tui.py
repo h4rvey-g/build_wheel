@@ -258,14 +258,14 @@ class ViewTests(unittest.TestCase):
         self.assertIn("reviews      draw", qa)
         self.assertIn("sends back   check → draw", qa)
         tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
-        self.assertEqual(tasks["draw"][1:], ["1", "draw", "⟲1 20s", "analyst#2"])
+        self.assertEqual(tasks["draw"][1:], ["1", "draw", "✎1 20s", "analyst#2"])
         self.assertNotIn("←", " ".join(tasks["check"]))
         self.assertEqual(tasks["survey"][4], "—")
         around = {key: cells[1].plain for key, cells in task_rows(view, "check")}
         self.assertEqual(around, {"project": "", "draw": "↑1", "survey": "2", "check": "3"})
         self.assertEqual(task_rows(view, "draw")[3][1][1].plain, "↓3")
         self.assertIn("review       qa asked for changes in round 1", render_task(view, "draw").plain)
-        self.assertIn("⟲ round 1: revise: clipped", render_task(view, "draw").plain)
+        self.assertIn("✎ round 1: revise: clipped", render_task(view, "draw").plain)
         self.assertIn("no role yet", render_task(view, "survey").plain)
 
     def test_loading_a_folder_without_a_plan_creates_nothing(self):

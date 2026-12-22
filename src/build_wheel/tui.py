@@ -48,7 +48,7 @@ EVENTS = {
     "marker_rejected": ("⚠", "yellow", "{role} line dropped in {task}: {detail}"),
     "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
     "task_assigned": ("→", "cyan", "{task} assigned to {role} {detail}"),
-    "review_round": ("⟲", "magenta", "{role} reviewed {task}, {detail}"),
+    "review_round": ("✎", "magenta", "{role} reviewed {task}, {detail}"),
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
@@ -343,7 +343,7 @@ def task_rows(view: RunView, selected: str | None = None) -> list[tuple[str, tup
         if len(item.starts) > 1:
             elapsed.append(f"↻{len(item.starts) - 1} ", "magenta")
         if item.reviews:
-            elapsed.append(f"⟲{len(item.reviews)} ", "magenta")
+            elapsed.append(f"✎{len(item.reviews)} ", "magenta")
         elapsed.append(_duration(_task_time(view, item)), color if item.status == "running" else "")
         relation = ""
         if chosen and item.task.id in chosen.depends_on:
@@ -603,7 +603,7 @@ def _result(view: RunView, item: TaskView) -> Text:
     if item.reviews:
         text.append("\n\nReview rounds", "bold")
         for detail in item.reviews:
-            text.append(f"\n⟲ {detail}", "green" if detail.split(": ")[1:2] == ["pass"] else "magenta")
+            text.append(f"\n✎ {detail}", "green" if detail.split(": ")[1:2] == ["pass"] else "magenta")
     return text
 
 
