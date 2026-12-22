@@ -84,19 +84,20 @@ class CliTests(unittest.TestCase):
                 popen.assert_called_once()
             self.assertEqual(RunStore(root).take_replies(), [("fetch", "use the 2018 wave")])
 
-    def test_attach_opens_the_tasks_session_and_only_a_reply_there_continues_the_run(self):
+    def test_attach_opens_the_coordinator_session_that_asked_and_only_a_reply_there_continues_the_run(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()  # the CLI resolves the project path: /var is /private/var on macOS
             sessions = root / "sessions"
-            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}])
-            (root / ".build_wheel" / "state.json").write_text(json.dumps({"status": "blocked", "run_id": "r1", "completed": []}))
+            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}, {"id": "other", "role": "qa", "prompt": "y"}])
+            asked = {"fetch": {"session": "r1-coordinator-decide-ab", "reason": "log in"}}
+            (root / ".build_wheel" / "state.json").write_text(json.dumps({"status": "blocked", "run_id": "r1", "completed": [], "asked": asked}))
             sessions.mkdir()
             seen = []
 
             def person(writes: bool):
                 """Stands in for interactive pi: checks the attach is held, then writes to the agent or leaves."""
                 message = json.dumps({"type": "message", "message": {"role": "user", "content": "logged in"}})
-                script = f"open({str(sessions / 't_r1-qa-fetch.jsonl')!r}, 'a').write({message!r} + '\\n')" if writes else "pass"
+                script = f"open({str(sessions / 't_r1-coordinator-decide-ab.jsonl')!r}, 'a').write({message!r} + '\\n')" if writes else "pass"
 
                 def sandboxed(runner, request, role, project_root, runtime_dir, interactive=False):
                     seen.append((request.session_id, interactive, [live for _, _, live in RunStore(root).attaches()]))
@@ -117,15 +118,16 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(main(["attach", str(root), "fetch"]), 0)
                 launch.assert_called_once_with(root)
             [(task, record, live)] = RunStore(root).attaches()
-            self.assertEqual((task, record["role"], record["turns"], live), ("fetch", "qa", 0, False))  # left for the runner
+            self.assertEqual((task, record["role"], record["turns"], live), ("fetch", "coordinator", 0, False))  # left for the runner
             events = [json.loads(line)["event"] for line in (root / ".build_wheel" / "activity.jsonl").read_text().splitlines()]
             self.assertEqual(events, ["user_attached", "user_detached", "user_attached"])
-            self.assertEqual(seen[0][:2], ("r1-qa-fetch", True))
+            self.assertEqual(seen[0][:2], ("r1-coordinator-decide-ab", True))
             self.assertEqual(main(["attach", str(root), "nope"]), 2)
-            # another qa task is working in the same session: no second writer
-            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}, {"id": "tidy", "role": "qa", "prompt": "y"}])
+            self.assertEqual(main(["attach", str(root), "other"]), 2)  # no coordinator asked about it
+            # a coordinator task is working now: no second coordinator beside it
+            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}, {"id": "tidy", "role": "coordinator", "prompt": "y"}])
             with (root / ".build_wheel" / "activity.jsonl").open("a") as log:
-                log.write(json.dumps({"event": "task_started", "role": "qa", "task": "tidy"}) + "\n")
+                log.write(json.dumps({"event": "task_started", "role": "coordinator", "task": "tidy"}) + "\n")
             with mock.patch.object(RunStore, "runner_alive", return_value=True), mock.patch("build_wheel.cli.subprocess.run") as run:
                 self.assertEqual(main(["attach", str(root), "fetch"]), 2)
                 run.assert_not_called()

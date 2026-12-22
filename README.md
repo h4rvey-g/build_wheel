@@ -116,8 +116,8 @@ build-wheel status .  # raw run state as JSON
 build-wheel stop .    # stop after the running tasks finish
 build-wheel approve . # go back as a gate task proposed, then continue
 build-wheel reject .  # keep the results instead, then continue
-build-wheel attach . TASK        # talk with a blocked task's agent in its own pi session
-build-wheel reply . TASK "text"  # or answer it in one message; empty just retries it
+build-wheel attach . TASK        # talk a blocked task through with the coordinator that asked you
+build-wheel reply . TASK "text"  # or answer it in one message; empty once you did what it asked
 ```
 
 `start` runs detached and refuses a plan that `check` reports errors for.
@@ -126,6 +126,7 @@ cannot proceed sends `BUILD_WHEEL_ESCALATE`. Even a `BUILD_WHEEL_BLOCKED`
 from an older worker prompt goes to the coordinator for a decision, not
 straight to you. The coordinator checks existing resources and permissions,
 then can resolve the problem and retry with guidance, schedule a prerequisite,
+reopen a completed task upstream so it and everything after it run again,
 request a specific human action, or stop the run. Ordinary failures take the
 same route. Without a coordinator the run fails on escalation. Three failed
 or escalated attempts stop the run; `start` gives it fresh attempts.
@@ -149,19 +150,22 @@ across retries, resumes and reruns. `in/<task>/` is for automatic transfers:
 the runtime replaces declared paths, including whole declared directories,
 but leaves unrelated files from older handoffs alone.
 
-Answer a blocked task with `t` in the TUI. Inside Rex, for a pi role, `t`
-opens a float pane with the agent's own pi session, resumed in its role's
-sandbox: you see what it did and asked, and talk with it there. Close the pane
-or quit pi whenever you like. If you wrote anything, the task goes on in that
-session with your conversation in its context; if you didn't, it keeps
-waiting. No other agent of that role starts while the pane is open.
-`build-wheel attach . TASK` does the same in any
-terminal. Elsewhere, or for Claude Code and Codex, `t` asks for a typed reply,
-which the task's next attempts get marked `From the user`; leave it empty once
-you have done the requested action. Either way a running run applies your
-answer at once and starts the task beside the others; a paused run continues,
-and `start` retries every held task. The coordinator sees your typed replies
-if the task escalates again.
+Answer a blocked task with `t` in the TUI. You answer the coordinator that
+asked you, since only it sees the whole job and can direct any role. Inside
+Rex, when the coordinator runs on pi, `t` opens a float pane with the
+coordinator session that handed you the task, resumed in its sandbox: it
+knows the situation, and you talk it through there. Close the pane or quit pi
+whenever you like. If you wrote anything, that coordinator decides how the
+task goes on once you close it: it can retry the task, add a task for another
+role, reopen a completed task upstream (for example the download your
+approval is for), ask you again, or stop. If you wrote nothing, the task keeps
+waiting. No coordinator task starts while the pane is open.
+`build-wheel attach . TASK` does the same in any terminal. Elsewhere, or for
+Claude Code and Codex, `t` asks for a typed reply, which that coordinator hears
+the same way; leave it empty once you have done the requested action. Either
+way your words reach the task's worker, and any task the coordinator reopens,
+verbatim and marked `From the user`. A running run applies your answer at
+once; a paused run continues, and `start` retries every held task.
 
 Stopping starts no new tasks and lets the running ones finish. An agent that
 prints nothing for two hours is stopped as stalled, which counts as a failed attempt. A pi agent whose

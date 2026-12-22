@@ -14,7 +14,7 @@ from .activity import RunStore
 from .graph import RunEngine
 from .models import PlanError
 from .plan import check_plan, load_plan, plan_path, template_plan
-from .runner import SubprocessRunner, user_turns
+from .runner import SubprocessRunner, user_messages
 from .skills import default_skill_dir, install_skills
 
 
@@ -131,7 +131,8 @@ def decide(root: Path, decision: str) -> str:
 
 
 def reply(root: Path, task: str, text: str) -> str:
-    """Answer a blocked task. Its next attempt reads the reply; a live run starts it at once, a paused one continues."""
+    """Answer a blocked task. The coordinator that asked decides how it goes on, and its next attempts read the reply;
+    a live run applies it at once, a paused one continues."""
     store = RunStore(root)
     state = store.load()
     known = {item.id for item in load_plan(plan_path(root)).tasks} | {item.get("id") for item in state.get("dynamic_tasks", [])}
@@ -163,10 +164,10 @@ def cmd_reply(root: Path, task: str, text: str) -> int:
 
 
 def attach(root: Path, task_id: str) -> str:
-    """Open the pi session a blocked task ran in, in its role's sandbox, for a person to talk with its agent.
+    """Open the coordinator session that handed a task to the person, in the coordinator's sandbox, to talk it through.
 
-    Agents of that role wait meanwhile. Leaving after writing to the agent lets the task go on in the same session;
-    leaving without a word changes nothing.
+    Coordinator tasks wait meanwhile. Leaving after writing has that coordinator decide how the task goes on, and the
+    person's words reach the task's worker verbatim; leaving without a word changes nothing.
     """
     plan, store = load_plan(plan_path(root)), RunStore(root)
     state = store.load()
@@ -176,26 +177,26 @@ def attach(root: Path, task_id: str) -> str:
     try:
         request, role, busy = RunEngine(root, plan, runner, state["run_id"], store).session_of(task_id)
     except KeyError:
-        raise LaunchError(f"no task {task_id!r} with a role") from None
-    if busy:  # the person's agent would work beside another of the role on the same instance
-        raise LaunchError(f"{busy} of the same role is working now; answer once it finishes, or use build-wheel reply")
+        raise LaunchError(f"no coordinator asked you about {task_id!r}; answer with build-wheel reply") from None
+    if busy:  # the person's coordinator would work beside another on the same instance
+        raise LaunchError(f"the coordinator is working on {busy} now; answer once it finishes, or use build-wheel reply")
     if request.cli != "pi":
-        raise LaunchError(f"{task_id} runs on {request.cli}, whose sessions build_wheel doesn't resume; use build-wheel reply")
+        raise LaunchError(f"the coordinator runs on {request.cli}, whose sessions build_wheel doesn't resume; use build-wheel reply")
     try:
         command, environment = runner.sandboxed(request, role, root, root / ".build_wheel", interactive=True)
     except (OSError, ValueError) as exc:
         raise LaunchError(str(exc)) from None
     session_dir = runner.session_dir(request)
-    turns = user_turns(session_dir, request.session_id)
+    turns = len(user_messages(session_dir, request.session_id))
     lock = store.hold_attach(task_id, {"role": request.role_name, "session_dir": str(session_dir), "session_id": request.session_id, "turns": turns})
     if lock is None:
         raise LaunchError(f"someone is already answering {task_id}")
     with lock:
-        store.activity.emit("user_attached", role="user", task=task_id, detail="answering in its session")
+        store.activity.emit("user_attached", role="user", task=task_id, detail="answering its question")
         for number in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(number, lambda *_: None)  # pi gets them too; closing the pane must still record the answer
         subprocess.run(command, cwd=root, env=environment)
-        answered = user_turns(session_dir, request.session_id) > turns
+        answered = len(user_messages(session_dir, request.session_id)) > turns
         if not answered:
             store.end_attach(task_id)
             store.activity.emit("user_detached", role="user", task=task_id, detail="closed its session without a reply")
@@ -203,7 +204,7 @@ def attach(root: Path, task_id: str) -> str:
     if not answered:
         return f"{task_id}: nothing written, it still waits for you"
     if store.runner_alive():
-        return f"{task_id}: answered; it goes on shortly"
+        return f"{task_id}: answered; the coordinator decides shortly"
     run_id, _ = launch(root)
     return f"{task_id}: answered; continued {run_id}"
 
@@ -266,7 +267,7 @@ def parser() -> argparse.ArgumentParser:
     answer.add_argument("project")
     answer.add_argument("task")
     answer.add_argument("text", nargs="?", default="", help="what its next attempt is told; empty just retries it")
-    talk = sub.add_parser("attach", help="talk with a blocked task's agent in its own pi session")
+    talk = sub.add_parser("attach", help="talk a blocked task through with the coordinator that asked you, in its pi session")
     talk.add_argument("project")
     talk.add_argument("task")
     install = sub.add_parser("install-skills")

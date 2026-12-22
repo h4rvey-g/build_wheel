@@ -235,9 +235,9 @@ def final_error(stdout: str) -> str | None:
     return error
 
 
-def user_turns(session_dir: Path, session_id: str) -> int:
-    """How many user messages a pi session holds; it grows when a person writes to the agent in it."""
-    count = 0
+def user_messages(session_dir: Path, session_id: str) -> list[str]:
+    """The text of each user message in a pi session, oldest first; it grows when a person writes to the agent in it."""
+    texts = []
     for path in session_dir.glob(f"*_{session_id}.jsonl"):
         for line in path.read_text(errors="replace").splitlines():
             try:
@@ -245,8 +245,11 @@ def user_turns(session_dir: Path, session_id: str) -> int:
             except json.JSONDecodeError:
                 continue  # a line pi is still writing
             message = record.get("message") if isinstance(record, dict) else None
-            count += record.get("type") == "message" and isinstance(message, dict) and message.get("role") == "user"
-    return count
+            if record.get("type") == "message" and isinstance(message, dict) and message.get("role") == "user":
+                content = message.get("content")
+                parts = [content] if isinstance(content, str) else [part.get("text", "") for part in content or [] if isinstance(part, dict)]
+                texts.append("\n".join(part for part in parts if isinstance(part, str)).strip())
+    return texts
 
 
 def marker_values(output: str, prefix: str) -> Iterator[tuple[str, Any]]:

@@ -58,7 +58,7 @@ EVENTS = {
     "decision_stopped": ("■", "red", "coordinator stopped the run at {task}: {detail}"),
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
     "user_reply": ("↩", "cyan", "you replied on {task}: {detail}"),
-    "user_attached": ("↩", "cyan", "you opened {task}'s session: {detail}"),
+    "user_attached": ("↩", "cyan", "you opened the coordinator on {task}: {detail}"),
     "user_detached": ("⊘", "red", "you left {task}: {detail}"),
     "deadlock": ("⊘", "red", "blocked: {detail}"),
     "run_finished": ("■", "", "run finished: {detail}"),
@@ -105,6 +105,7 @@ class RunView:
     stop_requested: bool = False
     iteration: int = 1
     proposal: dict | None = None  # a rerun waiting for a person
+    asked: dict[str, dict] = field(default_factory=dict)  # task id -> the coordinator session that asked the person about it
     models: dict[str, dict[str, str]] = field(default_factory=dict)  # the user's model for each model type
 
 
@@ -140,7 +141,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
         status = "runner exited"
     view = RunView(root, now or time.time(), status, events=events, started_at=state.get("started_at"))
     view.stop_requested = store.stop_requested()
-    view.iteration, view.proposal = state.get("iteration", 1), state.get("proposal")
+    view.iteration, view.proposal, view.asked = state.get("iteration", 1), state.get("proposal"), state.get("asked", {})
     try:
         view.plan = load_plan(plan_path(root))
     except PlanError as exc:
@@ -875,9 +876,9 @@ class ReplyScreen(ModalScreen[str | None]):
             yield Static(f"Needs: {self.question}", classes="question")
             yield Input(placeholder="your answer, or empty once you have done what it needs")
             yield Static(
-                "Enter sends and retries the task · Esc cancels\n"
-                "Its next attempt reads your reply but not the question above, so say it in full."
-                + (f"\nTo talk with the agent in its own session instead, run in another terminal:\n{self.talk}" if self.talk else ""),
+                "Enter sends it · Esc cancels\n"
+                "The coordinator that asked decides how the task goes on; its worker reads your reply but not the question above, so say it in full."
+                + (f"\nTo talk it through with the coordinator instead, run in another terminal:\n{self.talk}" if self.talk else ""),
                 classes="hint",
             )
 
@@ -1170,13 +1171,14 @@ class BuildWheelApp(App[None]):
             self._decide("reject")
 
     def action_reply(self) -> None:
-        """Open the agent's own pi session in a Rex float pane; elsewhere, or for other CLIs, ask for a typed reply."""
+        """Open the coordinator session that asked, in a Rex float pane; elsewhere, or for other CLIs, ask for a typed reply."""
         task = self._reply_target()
         if task is None:
             return
         item = next(item for item in self.view.tasks if item.task.id == task)
-        runtime = self.view.plan.role_runtime.get(item.task.role, {})
-        talk = (runtime.get("cli") or self.view.plan.default_cli) == "pi"
+        runtime = self.view.plan.role_runtime.get("coordinator", {})
+        asked = task in self.view.asked or item.task.role == "coordinator"
+        talk = asked and (runtime.get("cli") or self.view.plan.default_cli) == "pi"
         if talk and os.environ.get("REX_BLOCK") and shutil.which("rex") and self._open_session_pane(task):
             return
         hint = f"build-wheel attach {shlex.quote(str(self.root))} {shlex.quote(task)}" if talk else ""
@@ -1200,7 +1202,7 @@ class BuildWheelApp(App[None]):
         if result.returncode:
             self.notify(f"Rex pane failed: {(result.stderr or result.stdout).strip()}", severity="error")
             return False
-        self.notify(f"{task}: talk with its agent in the pane; close it when done")
+        self.notify(f"{task}: talk with the coordinator in the pane; close it when done")
         return True
 
     def _send_reply(self, task: str, answer: str | None) -> None:

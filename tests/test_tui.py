@@ -161,17 +161,17 @@ class ViewTests(unittest.TestCase):
         blocked = [
             {"time": 10, "event": "task_started", "role": "qa", "task": "build", "detail": ""},
             {"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"},
-            {"time": 30, "event": "user_attached", "role": "user", "task": "build", "detail": "answering in its session"},
+            {"time": 30, "event": "user_attached", "role": "user", "task": "build", "detail": "answering its question"},
         ]
-        answered = {"time": 40, "event": "user_reply", "role": "user", "task": "build", "detail": "answered in its session"}
-        for events, status, line in ((blocked, "blocked", "you opened build's session"), ([*blocked, answered], "queued", "you replied on build")):
+        answered = {"time": 40, "event": "user_reply", "role": "user", "task": "build", "detail": "I logged in"}
+        for events, status, line in ((blocked, "blocked", "you opened the coordinator on build"), ([*blocked, answered], "queued", "you replied on build")):
             with tempfile.TemporaryDirectory() as directory, runner(alive=True):
                 root = Path(directory)
                 make_project(root, state={"status": "running", "run_id": "r1", "completed": [], "started_at": 0}, events=events)
                 view = load_view(root)
             self.assertEqual(view.tasks[0].status, status)
             self.assertIn(line, render_activity(view, "build").splitlines()[0])
-        self.assertIn("you replied  answered in its session", render_task(view, "build").plain)
+        self.assertIn("you replied  I logged in", render_task(view, "build").plain)
 
     def test_task_detail_shows_its_interface(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
@@ -446,9 +446,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("escape")
                 self.assertFalse((root / ".build_wheel" / "stop.request").exists())
 
-    async def test_t_opens_the_blocked_agents_session_in_a_rex_pane_or_else_asks_for_a_reply(self):
+    async def test_t_opens_the_coordinator_that_asked_in_a_rex_pane_or_else_asks_for_a_reply(self):
+        asked = {"build": {"session": "r1-coordinator-decide-ab", "reason": "log in to CHARLS"}}
         blocked = dict(
-            state={"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0},
+            state={"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0, "asked": asked},
             events=[{"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in to CHARLS"}],
         )
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):

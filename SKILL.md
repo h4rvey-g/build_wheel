@@ -209,7 +209,8 @@ that emit `BUILD_WHEEL_BLOCKED` also trigger that decision.
 
 The coordinator assesses the obstacle independently. Resolve it within the
 approved scope and retry with a local note, add a prerequisite and make the
-retry wait for it, or stop if the task cannot proceed. Failed tasks take the
+retry wait for it, reopen a completed task upstream, or stop if the task
+cannot proceed. Failed tasks take the
 same route. Three failed or escalated attempts of one task stop the run.
 
 Only the coordinator may interrupt the user, and only when their action is
@@ -220,11 +221,12 @@ must take. If the user must supply files, ask for copies in
 `.build_wheel/cells/<role>/manual/<task>/` of the affected task. Preserve the
 originals. Never use `in/<task>/` for handoffs: declared inputs there are
 refreshed on each attempt. Independent tasks keep running. The person answers
-with `t` in the TUI: inside Rex, for a pi role, it opens the agent's own pi
-session in a float pane (`build-wheel attach . TASK` in any terminal), and the
-task goes on in that session once they close it after writing; otherwise a
-typed reply (`build-wheel reply . TASK "text"`) reaches the task's next
-attempts. Phrase the request so the user's answer is usable by the worker.
+the coordinator that asked, with `t` in the TUI: inside Rex, for a pi
+coordinator, it opens that coordinator session in a float pane
+(`build-wheel attach . TASK` in any terminal); otherwise a typed reply
+(`build-wheel reply . TASK "text"`). That coordinator then decides how the task
+goes on, and may reopen a completed task upstream to act on the answer. The
+user's words reach the task's worker, and any reopened task, verbatim.
 
 ## After approval
 
