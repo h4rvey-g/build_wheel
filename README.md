@@ -174,12 +174,12 @@ activity with the reason. `status` reports a run whose runner process died as
 `runner exited`.
 `prepare` and `resume` remain as aliases of `check` and `start`.
 
-`tui` is one screen: the run order on the left, details for the selected row
-on the right, and that row's activity at the bottom. Each task in the run order
-has a number; on the selected task, `↑` marks the tasks it waits for and `↓`
-the ones waiting for it. `r` switches the left side between the run order and
-the roles: each role's working instances, paths, who it messages and hears
-from, the reviews it does or gets, the work it may send back, and its tasks.
+In `tui`, click the **Tasks** or **Roles** tab on the left to switch lists.
+The selected row's details appear on the right and its activity at the bottom.
+**Tasks** lists tasks in run order. For the selected task, `↑` marks the tasks
+it waits for and `↓` the ones waiting for it. **Roles** shows each role's
+working instances, paths, who it messages and hears from, the reviews it does
+or gets, the work it may send back, and its tasks.
 The `project` row shows the plan check (the core roles, project roles in the
 core, a coordinator prompt that still lacks this job's confidentiality task,
 compartments that can reach run metadata or message each other, reviewers that

@@ -361,11 +361,30 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([table.get_cell(key, "number").plain for key in ("build", "review", "report")], ["1", "↓2", "3"])
                 await pilot.press("up")  # the project row: the run's own events
                 self.assertIn("Activity · run", str(tree.border_title))
-                await pilot.press("r", "down")  # coordinator: what it got
+                await pilot.click("#roles-tab")
+                await pilot.press("down")  # coordinator: what it got
                 self.assertIn("Activity · coordinator", str(tree.border_title))
                 self.assertIn("built and tested", tree.root.children[0].label.plain)
 
-    async def test_r_switches_to_the_roles_page_and_a_proposed_rerun_takes_two_presses_to_approve(self):
+    async def test_clicking_tabs_switches_the_list_and_keeps_row_navigation(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.press("r")
+                self.assertEqual(app.selected, "review")
+                self.assertTrue(app.follow)
+                await pilot.click("#roles-tab")
+                await pilot.press("down")
+                self.assertEqual(app.selected, "role:coordinator")
+                self.assertIn("instance working", str(app.query_one("#detail-body").render()))
+                await pilot.click("#tasks-tab")
+                await pilot.press("down")
+                self.assertEqual(app.selected, "build")
+                self.assertEqual(app.query_one("#detail").border_title, "Task")
+
+    async def test_a_proposed_rerun_takes_two_presses_to_approve(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
             root = Path(directory)
             make_project(root, state={"status": "blocked", "run_id": "r1", "completed": ["build"], "proposal": {"gate": "review", "from": "build", "reason": "weak"}})
@@ -378,12 +397,6 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     decide.assert_not_called()
                     await pilot.press("a")
                     decide.assert_called_once_with(root, "approve")
-                    await pilot.press("r", "down")
-                    self.assertEqual(app.query_one("#tasks").border_title, "Roles")
-                    self.assertEqual(app.selected, "role:coordinator")
-                    self.assertIn("instance working", str(app.query_one("#detail-body").render()))
-                    await pilot.press("r")
-                    self.assertEqual(app.query_one("#tasks").border_title, "Run order")
 
     async def test_m_puts_a_role_on_a_model_type_or_its_own_model_and_sets_each_types_model(self):
         listed = [("anthropic/claude-opus-5-5", "1M context · thinking"), ("openai/gpt-6.3-astra", "500K context · thinking")]
@@ -398,7 +411,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             make_project(root, **RUNNING)
             app = BuildWheelApp(root)
             async with app.run_test(size=(120, 40)) as pilot:
-                await pilot.press("r", "down")  # coordinator, on smart
+                await pilot.click("#roles-tab")
+                await pilot.press("down")  # coordinator, on smart
                 self.assertTrue(app.check_action("runtime", ()))
                 await pilot.press("m")
                 self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · model")
@@ -418,7 +432,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("m", "up", "up", "up", "enter")  # back on a type, its own model gives way
                 self.assertEqual((load_plan(plan_path(root)).roles["coordinator"].tier, load_plan(plan_path(root)).role_runtime), ("smart", {}))
                 # the project row sets what each type runs on, for every project by default
-                await pilot.press("r", "up", "up")
+                await pilot.click("#tasks-tab")
                 self.assertTrue(app.check_action("runtime", ()))
                 await pilot.press("m")
                 self.assertEqual(app.screen.query_one("#runtime").border_title, "Model types")

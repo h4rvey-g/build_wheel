@@ -21,7 +21,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import DescendantBlur, DescendantFocus
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static, Tree
+from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static, Tab, Tabs, Tree
 
 from .activity import RunStore
 from .cli import LaunchError, decide, launch, reply
@@ -893,7 +893,8 @@ class BuildWheelApp(App[None]):
     CSS = """
     #status { height: 1; padding: 0 1; background: $panel; text-wrap: nowrap; text-overflow: ellipsis; }
     #main { height: 1fr; }
-    #tasks { width: auto; max-width: 50%; height: 1fr; }
+    #sidebar { width: auto; max-width: 50%; }
+    #tasks { width: auto; max-width: 100%; height: 1fr; }
     #detail { width: 1fr; padding: 0 1; }
     #activity { height: auto; max-height: 10; padding: 0 1; }
     #activity:focus { max-height: 50%; border: round $accent; }
@@ -912,12 +913,10 @@ class BuildWheelApp(App[None]):
         ("a", "approve", "Approve going back"),
         ("n", "reject", "Keep the results"),
         ("t", "reply", "Reply"),
-        ("r", "show_roles", "Roles"),
-        ("r", "show_tasks", "Run order"),
         ("e", "edit", "Edit plan"),
         ("m", "runtime", "Model"),
         ("l", "activity", "Activity"),
-        ("escape", "back", "Back to tasks"),
+        ("escape", "back", "Back to list"),
         ("q", "leave", "Quit"),
         ("q", "leave_running", "Quit (run keeps going)"),
     ]
@@ -939,7 +938,9 @@ class BuildWheelApp(App[None]):
     def compose(self) -> ComposeResult:
         yield Static(id="status")
         with Horizontal(id="main"):
-            yield DataTable(id="tasks", cursor_type="row", show_header=False)
+            with Vertical(id="sidebar"):
+                yield Tabs(Tab("Tasks", id="tasks-tab"), Tab("Roles", id="roles-tab"))
+                yield DataTable(id="tasks", cursor_type="row", show_header=False)
             yield VerticalScroll(Static(id="detail-body"), id="detail")
         yield ActivityTree("activity", id="activity")
         yield Footer(show_command_palette=False)
@@ -947,16 +948,15 @@ class BuildWheelApp(App[None]):
     def on_mount(self) -> None:
         activity = self.query_one(ActivityTree)
         activity.show_root = False
-        table = self.query_one(DataTable)
-        table.border_title = "Run order"
         self.refresh_view()
-        table.focus()
+        self.query_one(DataTable).focus()
         self.set_interval(1.0, self.refresh_view)
 
     def refresh_view(self) -> None:
         if isinstance(self.screen, ModalScreen):
             return  # queries reach only the dialog; the screen catches up once it closes
         self.view = load_view(self.root)
+        self.query_one("#roles-tab").disabled = self.view.plan is None
         running = _running(self.view)
         if self.follow and running:
             self.selected = running.task.id
@@ -975,9 +975,7 @@ class BuildWheelApp(App[None]):
         rows = role_rows(self.view) if self.roles_page else task_rows(self.view, self.selected)
         keys = [key for key, _ in rows]
         table = self.query_one(DataTable)
-        table.border_title = "Roles" if self.roles_page else "Run order"
-        if not self.roles_page and self.selected != "project":
-            table.border_title = "Run order · ↑ needs · ↓ needed by"
+        table.border_title = "↑ needs · ↓ needed by" if not self.roles_page and self.selected != "project" else ""
         names = ROLE_COLUMNS if self.roles_page else TASK_COLUMNS
         if keys != self._row_keys or len(names) != len(self._columns):
             table.clear(columns=True)
@@ -1115,8 +1113,6 @@ class BuildWheelApp(App[None]):
             "approve": bool(self.view.proposal),
             "reject": bool(self.view.proposal),
             "reply": self._reply_target() is not None,
-            "show_roles": not self.roles_page and self.view.plan is not None,
-            "show_tasks": self.roles_page,
             "edit": not running and plan_path(self.root).exists(),
             "runtime": self._runtime_role() is not None,
             "activity": bool(self.view.events) and not isinstance(self.focused, ActivityTree),
@@ -1216,16 +1212,14 @@ class BuildWheelApp(App[None]):
             self.notify(str(exc), severity="error")
         self.refresh_view()
 
-    def _switch_page(self, roles: bool) -> None:
+    def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+        roles = event.tab.id == "roles-tab"
+        if roles == self.roles_page:
+            return  # The initial Tasks activation must keep the running task selected.
         self.roles_page, self.follow = roles, False
         self.selected = "project"
         self.refresh_view()
-
-    def action_show_roles(self) -> None:
-        self._switch_page(True)
-
-    def action_show_tasks(self) -> None:
-        self._switch_page(False)
+        self.query_one(DataTable).focus()
 
     def action_edit(self) -> None:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
