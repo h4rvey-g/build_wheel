@@ -252,7 +252,7 @@ def user_turns(session_dir: Path, session_id: str) -> int:
 def marker_values(output: str, prefix: str) -> Iterator[tuple[str, Any]]:
     """(line, its JSON payload or None when that isn't JSON) for each line that starts with `prefix`."""
     for line in output.splitlines():
-        line = line.strip()
+        line = line.strip().strip("`").strip()  # agents sometimes wrap the marker in inline code
         if line.startswith(prefix):
             try:
                 yield line, json.loads(line.removeprefix(prefix))

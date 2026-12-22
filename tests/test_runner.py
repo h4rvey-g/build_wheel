@@ -226,6 +226,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(parse_blocked('x\nBUILD_WHEEL_BLOCKED {"reason":"log in to CHARLS"}'), "log in to CHARLS")
         self.assertEqual(parse_blocked("BUILD_WHEEL_BLOCKED need the API key"), "need the API key")
         self.assertIsNone(parse_blocked("all done"))
+        self.assertEqual(parse_blocked('`BUILD_WHEEL_BLOCKED {"reason":"needs a code"}`'), "needs a code")
 
     def test_custom_coordinator_prompts_keep_the_last_resort_rule(self):
         role = Role("Coordinate an existing plan.", Permissions.from_dict({"read": [".build_wheel"]}))
