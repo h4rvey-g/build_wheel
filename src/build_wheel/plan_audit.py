@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .models import PLAN_DIR, Permissions, Plan, PlanError, Task
 from .plan import load_plan, load_preset, plan_path
-from .runner import AgentRequest, SubprocessRunner, marker_values
+from .runner import AgentRequest, SubprocessRunner, marker_values, tier_system_prompt
 
 REQUIREMENTS = "requirements.json"
 AUDIT = "plan-audit.json"
@@ -117,7 +117,7 @@ def run_audit(root: Path, plan: Plan) -> None:
         cli=cli,
         model=model["model"],
         thinking=model.get("thinking"),
-        system=role.prompt,
+        system=tier_system_prompt(role.tier, role.prompt),
     )
     runner = SubprocessRunner(cli, audit_id)
     try:

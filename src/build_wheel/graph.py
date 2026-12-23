@@ -35,6 +35,7 @@ from .runner import (
     parse_task_requests,
     prompt_for,
     system_prompt,
+    tier_system_prompt,
     user_messages,
 )
 
@@ -444,13 +445,14 @@ class RunEngine:
         return f"{self.run_id}-{name}-{task_id}" + (f"-i{rerun['iteration']}" if rerun else "")
 
     def _request_for(self, task: Task, role: Role, prompt: str, session: str | None = None) -> AgentRequest:
-        runtime = self.plan.runtime_for(task.role)
+        model_plan = self.plan
+        runtime = model_plan.runtime_for(task.role)
         try:  # A live edit can select another model, but clearing it must not select the CLI default.
             live = load_plan(plan_path(self.project_root))
             if task.role in live.roles:
                 choice = live.runtime_for(task.role)
                 if choice["cli"] == runtime["cli"] and (choice["model"] or "").strip():
-                    runtime = choice
+                    model_plan, runtime = live, choice
         except PlanError:
             pass  # missing or mid-edit: keep what the run started with
         return AgentRequest(
@@ -461,7 +463,7 @@ class RunEngine:
             model=runtime["model"],
             cli=runtime["cli"],
             thinking=runtime["thinking"],
-            system=system_prompt(task.role, role),
+            system=tier_system_prompt(model_plan.tier_for(task.role), system_prompt(task.role, role)),
         )
 
     def _assign(self, state: GraphState, tasks: list[Task]) -> None:

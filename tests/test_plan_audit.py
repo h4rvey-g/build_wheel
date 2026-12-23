@@ -59,6 +59,9 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(role.permissions.write)
         self.assertEqual({root / p for p in role.permissions.read}, {history / "requirements.json", history / "plan.json"})
         self.assertEqual(json.loads((history / "requirements.json").read_text()), json.loads(self.req.read_text()))
+        self.assertTrue(request.system.startswith("# MODE: UNRESTRICTED SANDBOX"))
+        self.assertTrue(request.system.endswith(role.prompt))
+        self.assertNotIn("# MODE:", request.prompt)
         self.assertIn("counterexample", request.system)
         record = json.loads(self.audit.read_text())
         self.assertEqual((record["verdict"], record["tier"], record["model"]), ("PASS", "dirty", "auditor/model"))
@@ -100,6 +103,7 @@ class AuditTests(unittest.TestCase):
         self.cmd("check", 0)
         request = self.run_agent.call_args.args[0]
         self.assertEqual((request.cli, request.model, request.thinking), ("codex", "audit-model", "medium"))
+        self.assertTrue(request.system.startswith("# MODE: UNRESTRICTED SANDBOX"))
         runtime["tiers"]["dirty"]["thinking"] = "off"
         self.plan.write_text(json.dumps(self.data))
         self.assertIn("codex takes no thinking level", self.cmd("check", 2))

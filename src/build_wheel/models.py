@@ -317,12 +317,19 @@ class Plan:
     version: int = 1
     tiers: dict[str, dict[str, str]] = field(default_factory=dict)
 
+    def tier_for(self, role: str) -> str | None:
+        """A worker's explicit model or non-pi CLI supersedes its tier."""
+        override = self.role_runtime.get(role, {})
+        if override.get("model") or (override.get("cli") or self.default_cli) != "pi":
+            return None
+        return self.roles[role].tier if role in self.roles else None
+
     def runtime_for(self, role: str) -> dict[str, str | None]:
         """Resolve the worker from the plan alone, so a change to user defaults can't change an audited choice."""
         override = self.role_runtime.get(role, {})
         cli = override.get("cli") or self.default_cli
-        tier = self.roles[role].tier if role in self.roles else None
-        entry = {} if override.get("model") or cli != "pi" or tier is None else self.tiers.get(tier, {})
+        tier = self.tier_for(role)
+        entry = self.tiers.get(tier, {}) if tier else {}
         return {"cli": cli, "model": override.get("model") or entry.get("model") or self.default_model, "thinking": override.get("thinking") or entry.get("thinking")}
 
     @classmethod

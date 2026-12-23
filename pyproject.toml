@@ -17,7 +17,7 @@ build-wheel = "build_wheel.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-build_wheel = ["presets/*.json"]
+build_wheel = ["presets/*.json", "presets/dafeiyu.md", "presets/dafeiyu.LICENSE"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

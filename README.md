@@ -130,6 +130,12 @@ The independent plan auditor **requires** `runtime.tiers.dirty.model` for
 the plan's default CLI, including Claude Code and Codex. It never inherits
 the QA or shared model. A thinking level is optional.
 
+Every request using the `dirty` tier, including the plan auditor, starts its
+build-wheel system text with the bundled body of [dafeiyu.md](https://github.com/ZiChuanLan/some-magic/blob/636556696e3f66920317431f7ff51b1ac0147f4f/dafeiyu.md).
+This is a style reference; role permissions, required questions and output
+formats still apply. There is no runtime download. A different tier or an
+explicit role model does not get this prefix, even for the same model ID.
+
 For each declared project role, the order is `runtime.overrides.<role>.model`,
 then its tier's model (pi only), then an explicit shared `runtime.model`.
 You don't have to fill unused tiers. An unresolved model blocks `check`

@@ -219,11 +219,11 @@ def _model_findings(plan: Plan) -> list[tuple[str, str]]:
         check_level(f"runtime.tiers.{tier}", plan.default_cli if tier == audit_tier else "pi", entry.get("thinking"))
 
     direct = []
-    for name, role in plan.roles.items():
+    for name in plan.roles:
         runtime = plan.runtime_for(name)
         cli, model = runtime["cli"], runtime["model"]
         override = plan.role_runtime.get(name, {})
-        tier = role.tier if cli == "pi" and not override.get("model") else None
+        tier = plan.tier_for(name)
         if override.get("thinking") or (tier == audit_tier and cli != plan.default_cli):
             check_level(name, cli, runtime["thinking"])
         if cli not in THINKING:

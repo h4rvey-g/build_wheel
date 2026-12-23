@@ -11,7 +11,7 @@ from unittest import mock
 from build_wheel.activity import RunStore
 from build_wheel.graph import MessageStore, RunEngine, _fingerprint
 from build_wheel.models import Plan, out_dir, run_order
-from build_wheel.plan import plan_path, save_plan, set_role_runtime, template_plan
+from build_wheel.plan import plan_path, save_plan, set_role_runtime, set_role_tier, template_plan
 from build_wheel.runner import (
     AUTHORITY,
     CELL_RULES,
@@ -93,6 +93,31 @@ class GraphTests(unittest.TestCase):
             runner = Switching()
             RunEngine(root, plan, runner, "run1").run()
         self.assertEqual([(item.model, item.thinking) for item in runner.requests], [(None, None), ("opus", "high")])
+
+    def test_dirty_prefix_follows_the_live_tier_not_the_model_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = replace(self.make_plan(), tiers={tier: {"model": "same"} for tier in ("dirty", "alternative", "fast")})
+            save_plan(plan_path(root), plan)
+            set_role_tier(root, "integrator", "dirty")
+            runner = FakeRunner()
+            RunEngine(root, plan, runner, "run1").run()
+            ordinary, dirty = runner.requests
+            self.assertEqual(ordinary.model, dirty.model)
+            self.assertTrue(ordinary.system.startswith(CORE_RULES))
+            self.assertTrue(dirty.system.startswith("# MODE: UNRESTRICTED SANDBOX"))
+            self.assertEqual(dirty.system.count("# MODE:"), 1)
+            self.assertIn(CORE_RULES, dirty.system)
+            self.assertNotIn("# MODE:", dirty.prompt)
+
+    def test_an_explicit_model_replaces_the_dirty_tier_and_its_prompt(self):
+        data = self.make_plan().to_dict()
+        data["roles"]["qa"]["tier"] = "dirty"
+        data["runtime"].update(tiers={"dirty": {"model": "same"}}, overrides={"qa": {"model": "same"}})
+        with tempfile.TemporaryDirectory() as directory:
+            runner = FakeRunner()
+            RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
+            self.assertTrue(runner.requests[0].system.startswith(CORE_RULES))
 
     def test_clearing_the_model_during_a_run_keeps_the_checked_choice(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -494,6 +519,16 @@ PASS = 'BUILD_WHEEL_PASS {"reason":"novel"}'
 
 
 class ExtensionTests(unittest.TestCase):
+    def test_dirty_reviewer_gets_one_prefix_per_round_without_changing_the_worker(self):
+        data = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}]).to_dict()
+        data["roles"]["audit"]["tier"] = "dirty"
+        data["runtime"]["tiers"] = {"dirty": {"model": "reviewer"}}
+        runner = ScriptedRunner({("draw", "audit"): [VERDICT % ("revise", "missing label"), VERDICT % ("pass", "")]})
+        with tempfile.TemporaryDirectory() as directory:
+            RunEngine(Path(directory), Plan.from_dict(data), runner, "run1").run()
+        self.assertEqual([request.system.count("# MODE: UNRESTRICTED SANDBOX") for request in runner.requests], [0, 1, 0, 1])
+        self.assertIn(CELL_RULES, runner.requests[1].system)
+
     def test_a_reviewed_task_goes_back_and_forth_until_the_reviewer_passes_it(self):
         plan = study_plan(
             [
