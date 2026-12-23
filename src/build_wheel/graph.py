@@ -5,6 +5,7 @@ import json
 import shutil
 import time
 import uuid
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
@@ -62,6 +63,10 @@ def _delivered(path: Path) -> bool:
     if path.is_dir():
         return any(item.is_file() for item in path.rglob("*"))
     return path.is_file() and path.stat().st_size > 0
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _fingerprint(text: str) -> str:
@@ -844,15 +849,62 @@ class RunEngine:
         self._add_tasks(state, list(new_tasks), asked)
         return second
 
-    def _situation(self, failed: Task, failure: str) -> str:
+    def _situation(self, failed: Task, failure: str, state: GraphState) -> str:
+        """The decision's brief: the failure, and the facts a fresh coordinator session would otherwise dig out of the
+        run files, reading plan.json and the activity log whole for a few lines of each."""
         notes = "\n".join(f"- {note}" for note in self.notes.get(failed.id, [])) or "(none)"
         replies = "\n".join(f"- {reply}" for reply in self.replies.get(failed.id, []))
         holdings = self._holdings(failed) if failed.role and failed.outputs else ""
+        entry = {key: value for key, value in failed.to_dict().items() if key not in ("id", "prompt")}
+        paths = effective_role(self.plan.roles[failed.role], failed).permissions.to_dict() if failed.role in self.plan.roles else {}
+        completed, held = state.get("completed", []), state.get("blocked", [])
+        upstream = []
+        for task_id in failed.depends_on:
+            task = self.tasks.get(task_id)
+            if task is None:
+                continue
+            shown = self._holdings(task) if task.role and task.outputs else ""
+            upstream.append(
+                f"- {task_id} ({task.role}), {'done' if task_id in completed else 'not done'}"
+                + "".join(f"\n  {line}" for line in shown.splitlines())
+            )
+        running = sorted(task.id for task, *_ in self.running.values())
+        waiting = [task_id for task_id in state.get("pending", []) if task_id not in {*running, *held, failed.id}]
+        report_path = self.project_root / report_file(failed.id)
+        report = report_path.read_text().strip()[-REPORT_CHARS:] if report_path.exists() else ""
+        history = self._history(failed.id)
         return (
             f"Task {failed.id!r}, done by {failed.role}, needs your decision: {failure}\n\n"
             + (f"What its out folder holds now, as the runtime counts it, not as the worker reports it:\n{holdings}\n\n" if holdings else "")
-            + f"Its prompt:\n{failed.prompt}\n\nNotes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
+            + f"Its prompt:\n{failed.prompt}\n\nIts plan entry besides the prompt: {json.dumps(entry)}\nIts role's paths and contacts: {json.dumps(paths)}\n\n"
+            + ("The tasks it depends on:\n" + "\n".join(upstream) + "\n\n" if upstream else "")
+            + f"The run, iteration {self._iteration()}: done: {', '.join(completed) or 'none'}; running: {', '.join(running) or 'none'}; "
+            f"held for a person: {', '.join(held) or 'none'}; not started: {', '.join(waiting) or 'none'}\n\n"
+            + (f"Its latest events, oldest first, tool calls aside:\n{history}\n\n" if history else "")
+            + (f"Its worker's latest report:\n{report}\n\n" if report else "")
+            + f"Notes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
             + (f"The user's answers on this task, which its worker gets verbatim:\n{replies}\n\n" if replies else "")
+            + "These facts come from .build_wheel/plan.json, state.json, activity.jsonl and reports/; open those only for what is missing here.\n\n"
+        )
+
+    def _history(self, task_id: str, limit: int = 30) -> str:
+        """The task's latest events in the activity log, without tool calls and agents' running commentary."""
+        try:
+            lines = self.store.activity.path.read_text().splitlines()
+        except OSError:
+            return ""
+        events: deque[dict] = deque(maxlen=limit)
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # a line still being written
+            if event.get("task") == task_id and event.get("event") not in ("agent_tool", "agent_text"):
+                events.append(event)
+        return "\n".join(
+            f"- {time.strftime('%H:%M', time.localtime(event.get('time', 0)))} {event.get('event')} {event.get('role') or ''}: "
+            + _clip(str(event.get("detail") or ""), 300)
+            for event in events
         )
 
     def _holdings(self, task: Task) -> str:
@@ -879,7 +931,7 @@ class RunEngine:
         if coordinator is None:
             state["status"] = "failed"
             return state
-        situation = self._situation(failed, state.get("failure", "unknown"))
+        situation = self._situation(failed, state.get("failure", "unknown"), state)
         prompt = (
             situation
             + "Assess the reported obstacle independently. Check the approved plan, existing inputs and permissions. "
@@ -915,7 +967,7 @@ class RunEngine:
         else:
             heard = "The user answered:\n" + ("\n".join(f"- {text}" for text in said) or "- (nothing typed: they took the step you asked for)")
         prompt = (
-            self._situation(failed, f"you handed it to the user: {asked_by.get('reason', '')}")
+            self._situation(failed, f"you handed it to the user: {asked_by.get('reason', '')}", state)
             + f"{heard}\n\nDecide now how {failed.id!r} goes on, as the user wants it. Their words reach its worker verbatim, "
             "and any task you reopen.\n"
             + DECISION_FORMS

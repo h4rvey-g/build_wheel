@@ -897,6 +897,34 @@ class CompartmentTests(unittest.TestCase):
         self.assertNotIn("mmHg", retry.system)
         self.assertEqual((state["added_depends"], state["notes"]), ({"model": ["relabel"]}, {"model": ["values are mmHg"]}))
 
+    def test_a_decision_brief_carries_the_facts_from_the_run_files(self):
+        plan = compartment_plan(
+            [
+                {"id": "measure", "role": "lab", "prompt": "measure", "outputs": {"bp.csv": "mmHg"}},
+                {"id": "model", "role": "stats", "prompt": "fit it", "depends_on": ["measure"], "inputs": {"measure": ["bp.csv"]}},
+            ]
+        )
+
+        class Reporting(ScriptedRunner):
+            def run(self, request, role, project_root, runtime_dir):
+                result = super().run(request, role, project_root, runtime_dir)
+                if request.task.id == "measure":
+                    (project_root / out_dir("lab", "measure") / "bp.csv").write_text("120")
+                if request.task.id == "model" and sum(item.task.id == "model" for item in self.requests) == 1:
+                    return replace(result, report="tried a mixed model; units unclear")
+                return result
+
+        runner = Reporting({"model": ['BUILD_WHEEL_ESCALATE {"reason":"units unclear"}']})
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(RunEngine(Path(directory), plan, runner, "run1").run()["status"], "completed")
+        brief = next(item.prompt for item in runner.requests if item.task.id == "decide-model")
+        self.assertIn("The tasks it depends on:\n- measure (lab), done\n  - bp.csv: 3 bytes", brief)
+        self.assertIn('"inputs": {"measure": ["bp.csv"]}', brief)
+        self.assertIn('"contact": ["coordinator"]', brief)
+        self.assertIn("iteration 1: done: measure; running: none; held for a person: none; not started: none", brief)
+        self.assertIn("task_failed stats: escalated: units unclear", brief)
+        self.assertIn("Its worker's latest report:\ntried a mixed model; units unclear", brief)
+
     def test_a_second_look_can_turn_a_handoff_into_a_retry(self):
         plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "x"}])
         runner = ScriptedRunner(
