@@ -24,7 +24,7 @@ def make_project(root: Path, state=None, events=(), plan=True) -> None:
         data["tasks"] = [
             {"id": "build", "role": "qa", "prompt": "build it"},
             {"id": "review", "role": "integrator", "prompt": "review it", "depends_on": ["build"]},
-            {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["review"]},
+            {"id": "report", "role": "coordinator", "prompt": "report", "depends_on": ["review"], "gate": {"may_rerun_from": ["build"]}},
         ]
         save_plan(plan_path(root), Plan.from_dict(data))
     runtime = root / ".build_wheel"

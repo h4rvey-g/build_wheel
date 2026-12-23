@@ -728,9 +728,16 @@ class RunEngine:
         return state
 
     def _add_tasks(self, state: GraphState, tasks: list[Task], creator: Task) -> None:
-        """Add the coordinator's new tasks that fit the roles and the outputs upstream of them; log the rest."""
+        """Add the coordinator's new tasks that fit the roles and the outputs upstream of them; log the rest.
+
+        A gate after all other work waits for them too, unless they wait for it, so the final verdict covers them."""
         pool = {**self.tasks, **{task.id: task for task in tasks}}
-        before = ancestors(pool.values())
+        before, known = ancestors(pool.values()), ancestors(self.tasks.values())
+        finals = [
+            task_id
+            for task_id, task in self.tasks.items()
+            if task.gate and task_id not in state.get("completed", []) and known.get(task_id, set()) >= set(self.tasks) - {task_id}
+        ]
         for task in tasks:
             problem = task_problem(task, self.plan.roles) or interface_problem(task, pool, before.get(task.id, set()))
             if problem:
@@ -739,6 +746,10 @@ class RunEngine:
             self.tasks[task.id] = task
             state.setdefault("pending", []).append(task.id)
             self.store.activity.emit("task_created", role=task.role, task=task.id, detail=f"by {creator.role}")
+            for gate in finals:
+                if gate not in before.get(task.id, set()):
+                    self.added_depends[gate] = list(dict.fromkeys((*self.added_depends.get(gate, []), task.id)))
+                    self.tasks[gate] = replace(self.tasks[gate], depends_on=tuple(dict.fromkeys((*self.tasks[gate].depends_on, task.id))))
 
     def _ask(self, asked: Task, session: str, default: dict | None) -> tuple[AgentResult, tuple[Task, ...], dict | None]:
         """Run a coordinator control task: its result, the tasks it adds, and its decision, or `default` without one."""

@@ -635,6 +635,25 @@ class ExtensionTests(unittest.TestCase):
                 self.assertIsNone(RunStore(root).load()["proposal"])
             self.assertEqual([item.task.id for item in runner.requests], runs, decision)
 
+    def test_the_final_gate_waits_for_tasks_the_coordinator_adds(self):
+        plan = study_plan(
+            [
+                {"id": "lock", "role": "coordinator", "prompt": "lock"},
+                {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["lock"], "gate": {"may_rerun_from": ["lock"]}},
+            ]
+        )
+        plan = replace(plan, parallel=1)  # check is ready first, so without the added dependency it runs before draw
+        added = (
+            'BUILD_WHEEL_TASK {"id":"draw","role":"analyst","prompt":"draw"}\n'
+            'BUILD_WHEEL_TASK {"id":"publish","role":"analyst","prompt":"publish","depends_on":["check"]}'  # after the gate: no cycle
+        )
+        runner = ScriptedRunner({"lock": [added], "check": [PASS]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertEqual(RunStore(root).load()["added_depends"], {"check": ["draw"]})
+        self.assertEqual([item.task.id for item in runner.requests], ["lock", "draw", "check", "publish"])
+
     def test_a_task_without_a_role_is_assigned_by_the_coordinator(self):
         plan = study_plan([{"id": "survey", "prompt": "survey the literature"}, {"id": "odd", "prompt": "something"}])
         answer = 'BUILD_WHEEL_ASSIGN {"task":"survey","role":"analyst"}\nBUILD_WHEEL_ASSIGN {"task":"odd","role":"nobody"}'

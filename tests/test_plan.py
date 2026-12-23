@@ -127,6 +127,9 @@ class PlanTests(unittest.TestCase):
         data["roles"]["integrator"]["permissions"]["write"] = ["src/app"]
         # qa's task depends on the integrator's, so it can reach qa, but no integrator task is sure to read what qa sends
         data["tasks"] = [{"id": "one", "role": "integrator", "prompt": "x"}, {"id": "two", "role": "qa", "prompt": "y", "depends_on": ["one"]}]
+        # without a gate after all other work, a failing final QA would still complete the run
+        self.assertIn("no gate comes after all other tasks", "\n".join(message for level, message in check_plan(Plan.from_dict(data), Path(".")) if level == "error"))
+        data["tasks"][1]["gate"] = {"may_rerun_from": ["one"]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text("")

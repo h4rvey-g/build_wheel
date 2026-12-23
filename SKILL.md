@@ -29,8 +29,11 @@ the questions to the user are only about what the secret contains.
 
 1. Inspect the target project without changing source files.
 2. Ask focused questions until these are clear: the brief, observable
-   acceptance checks, the secret, who belongs to the core, and runtime
-   constraints. The secret is at least the brief, the overall purpose, and how
+   acceptance checks, where each deliverable lands in the project, the secret,
+   who belongs to the core, and runtime constraints. Propose deliverable paths
+   from the project's own conventions (such as `results/`), and write the
+   agreed paths into the acceptance checks, so QA checks the files the user
+   will open. The secret is at least the brief, the overall purpose, and how
    the parts fit together; ask what else the compartments must not learn
    (data, methods, names, results) and which elements must never meet in one
    compartment. When the user names nothing more, that default is the secret.
@@ -87,6 +90,11 @@ Every other role is a compartment:
 - Compartments contact only the coordinator.
 - Only core roles write the real project. The integrator takes the
   compartments' outputs and assembles them.
+- Declared outputs stay in `.build_wheel`, where the user doesn't look. Every
+  plan has an integrator publish task whose `write` covers the agreed
+  deliverable paths: it puts the approved deliverables there, and the final
+  QA depends on it. Grant compartments no access to those paths, since they
+  hold the assembled whole.
 - Credentials are tools for the task that needs them, not part of the secret.
   Give the role that logs in (a data download, an API) read access to `.env`
   and `.env.keys`; the runtime tells it to read them with dotenvx and use them
@@ -136,7 +144,9 @@ Optional fields:
   It may send the work back, rerunning that task and everything after
   it. Compartments that run again see only the gate's `note`. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
-  analysis plan is locked or results are seen.
+  analysis plan is locked or results are seen. Give the final QA task a gate
+  and make it depend on all other work: `check` refuses a plan without one,
+  because otherwise a failing QA verdict still completes the run.
 
 ## Splitting work
 
@@ -152,7 +162,8 @@ neighbours' inputs and outputs, and a few links reveal the whole.
 - Where a critical step is uncertain, give it to two compartments in parallel
   and have a coordinator task compare their outputs.
 - Keep the master map in the plan: every acceptance check covered by a task,
-  every input fed by an output, every output taken by a task.
+  every input fed by an output, every output taken by a task, every
+  deliverable published to its agreed project path.
 - When one coordinator can't integrate everything, add sub-integrators: a
   compartment whose inputs are one branch's outputs knows that branch only.
 

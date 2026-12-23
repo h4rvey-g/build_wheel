@@ -50,8 +50,9 @@ Use the build-wheel skill to bootstrap this project.
 Project idea: <describe the project>
 
 Inspect the current directory first. Ask me focused questions until the scope,
-goals, acceptance checks, what the compartments must not learn, who belongs to
-the core, CLI/model choice, and runtime constraints are clear. Do not write
+goals, acceptance checks, where the deliverables go in the project, what the
+compartments must not learn, who belongs to the core, CLI/model choice, and
+runtime constraints are clear. Do not write
 application code or start workers yet.
 
 Then propose one combined plan showing every role's prompt, paths, contact
@@ -186,10 +187,10 @@ working instances, paths, who it messages and hears from, the reviews it does
 or gets, the work it may send back, and its tasks.
 The `project` row shows the plan check (the core roles, project roles in the
 core, a coordinator prompt that still lacks this job's confidentiality task,
-compartments that can reach run metadata or message each other, reviewers that
-see more than one compartment, outputs no task takes, contact edges that may
-never deliver, paths two roles can write, roles that can read `.env`), the
-acceptance checks, and the brief.
+a plan with no gate after all other work, compartments that can reach run
+metadata or message each other, reviewers that see more than one compartment,
+outputs no task takes, contact edges that may never deliver, paths two roles
+can write, roles that can read `.env`), the acceptance checks, and the brief.
 
 Select a task to see its **Result** above the plan. It shows blockers, review
 and gate decisions, and which declared outputs exist, with file sizes or item
@@ -271,6 +272,9 @@ it inside its task and tell it to escalate rather than ask around; it never
 sees the brief or `plan.json`. A role with `instances` > 1 is one trusted group
 sharing a cell: open inside, closed to every other compartment. Only core roles
 write the real project; the integrator assembles the compartments' outputs.
+Declared outputs stay in `.build_wheel`, so every plan has an integrator
+publish task that writes the approved deliverables to the agreed project paths,
+named in the acceptance checks, before the final QA.
 
 The runtime validates project-relative paths, makes writes readable, and
 rejects contacts that are not present in the plan. Tasks whose dependencies are
@@ -322,7 +326,9 @@ limits. The rest is optional and composes freely:
   only the gate's `note`, not which gate objected or why. With
   `"approve": "human"` (the default) the run waits for `approve` or `reject`;
   `"auto"` applies it at once. Use human approval wherever redoing work could
-  bias the result, such as after an analysis protocol is locked.
+  bias the result, such as after an analysis protocol is locked. `check`
+  requires one gate that depends on every other task, normally the final QA,
+  so the run completes only after that gate's `BUILD_WHEEL_PASS`.
 
 Split work by knowledge, never by process step. A chain of steps lets each
 role see its neighbours' inputs and outputs, and a few links reveal the whole.

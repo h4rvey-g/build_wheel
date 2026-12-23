@@ -187,6 +187,13 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
                 f"{count} of {len(edges)} contact edges may never deliver, because no task of the recipient depends on a task of the sender: {detail}",
             )
         )
+    # The run completes once no task is pending and a gate completes only on BUILD_WHEEL_PASS, so a gate after all
+    # other work is what stops a failing final verdict from completing the run. Tasks added at run time join its dependencies.
+    everything = {task.id for task in plan.tasks}
+    if plan.tasks and not any(task.gate and before[task.id] >= everything - {task.id} for task in plan.tasks):
+        findings.append(
+            ("error", "no gate comes after all other tasks, so the run completes even when the final QA fails; give the final QA task a gate and make it depend on all other work")
+        )
     writes = [(name, path) for name, role in plan.roles.items() for path in role.permissions.write if not covers(PLAN_DIR, path)]
     for index, (first, first_path) in enumerate(writes):
         for second, second_path in writes[index + 1 :]:

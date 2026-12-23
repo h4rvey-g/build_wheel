@@ -74,7 +74,13 @@ class CliTests(unittest.TestCase):
     def test_reply_answers_an_unfinished_task_and_continues_a_paused_run(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            make_checked_project(root, tasks=[{"id": "fetch", "role": "qa", "prompt": "x"}])
+            make_checked_project(
+                root,
+                tasks=[
+                    {"id": "fetch", "role": "integrator", "prompt": "x"},
+                    {"id": "verify", "role": "qa", "prompt": "y", "depends_on": ["fetch"], "gate": {"may_rerun_from": ["fetch"]}},
+                ],
+            )
             (root / ".build_wheel" / "state.json").write_text(json.dumps({"status": "blocked", "run_id": "r1", "completed": []}))
             self.assertEqual(main(["reply", str(root), "nope", "hi"]), 2)
             self.assertFalse(RunStore(root).replies_waiting())
