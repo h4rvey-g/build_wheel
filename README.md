@@ -205,9 +205,10 @@ Workers fix and rerun their own failing checks. A worker or reviewer that
 cannot proceed sends `BUILD_WHEEL_ESCALATE`. Even a `BUILD_WHEEL_BLOCKED`
 from an older worker prompt goes to the coordinator for a decision, not
 straight to you. The coordinator checks existing resources and permissions,
-then can resolve the problem and retry with guidance, schedule a prerequisite,
-reopen a completed task upstream so it and everything after it run again,
-request a specific human action, or stop the run. Ordinary failures take the
+and sees what the task's out folder actually holds, then can resolve the
+problem and retry with guidance, schedule a prerequisite, reopen a completed
+task upstream so it and everything after it run again, request a specific
+human action, or stop the run. Ordinary failures take the
 same route. Without a coordinator the run fails on escalation. Three failed
 or escalated attempts stop the run; `start` gives it fresh attempts.
 
@@ -218,9 +219,10 @@ runtime's rules, the role prompt, the marker lines it may use, and the rule
 that the plan outranks the agent's own configuration. The task prompt holds
 the current task, marked `From the approved plan` or `Added by the
 coordinator`, the coordinator's guidance, the inbox, and the task's paths.
-Only the plan's text and your answers to a blocked task carry your authority:
-guidance, messages, reports and review notes from agents inform the work but
-never override the plan.
+Only the plan's text and your answers to a blocked task carry your authority;
+where an answer conflicts with the plan, your answer wins. Guidance,
+messages, reports and review notes from agents inform the work but never
+override the plan.
 
 Only the coordinator can ask you to unblock a task. Independent tasks keep
 running. If asked for files, put copies in
@@ -374,7 +376,9 @@ limits. The rest is optional and composes freely:
 
 - `outputs`: each file the task delivers into
   `.build_wheel/cells/<role>/out/<task>/`, with its format, units, and quality
-  bar. A missing output fails the task. Write every assumption the consumer
+  bar. An output that is missing, an empty file or a folder without a file
+  gets the worker one more turn in its session, before any review round; if
+  it is still missing, the task fails. Write every assumption the consumer
   relies on into the spec; unwritten assumptions are where parts fail to fit.
 - `inputs`: outputs of upstream tasks this task gets. The runtime copies them
   into `.build_wheel/cells/<role>/in/<task>/` before it starts, without saying
@@ -393,8 +397,11 @@ limits. The rest is optional and composes freely:
   neither, both, or a target it may not rerun, the task fails instead of
   letting the work through. It may send the work back to an upstream task. That task and
   everything after it run again as the next iteration; superseded outputs are
-  moved to `out/<task>.before-iteration-<n>`. Compartments that run again see
-  only the gate's `note`, not which gate objected or why. With
+  moved to `out/<task>.before-iteration-<n>` (a retry within an iteration
+  keeps its earlier attempt's work). If the task the work goes back to is a
+  compartment, it sees only the gate's `note`, not which gate objected or why;
+  compartments after it hear only that work they depend on was redone, and a
+  task that hadn't run yet starts as usual. With
   `"approve": "human"` (the default) the run waits for `approve` or `reject`;
   `"auto"` applies it at once. Use human approval wherever redoing work could
   bias the result, such as after an analysis protocol is locked. `check`

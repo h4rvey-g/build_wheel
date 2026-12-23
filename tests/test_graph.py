@@ -573,6 +573,24 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("Their report:\nround 1: figures drawn", review.prompt)
         self.assertNotIn("thinking aloud", review.prompt)
 
+    def test_an_empty_output_gets_the_worker_an_extra_turn_before_the_reviewer_sees_it(self):
+        plan = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "outputs": {"figures": "PNG folder"}, "review": {"by": "audit"}}])
+
+        class Drawing(ScriptedRunner):
+            def run(self, request, role, project_root, runtime_dir):
+                if request.role_name == "analyst":
+                    figures = project_root / out_dir("analyst", "draw") / "figures"
+                    figures.mkdir(exist_ok=True)  # empty on the first call
+                    if any(item.role_name == "analyst" for item in self.requests):
+                        (figures / "a.png").write_bytes(b"png")
+                return super().run(request, role, project_root, runtime_dir)
+
+        runner = Drawing({("draw", "audit"): [VERDICT % ("pass", "")]})
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(RunEngine(Path(directory), plan, runner, "run1").run()["status"], "completed")
+        self.assertEqual([item.role_name for item in runner.requests], ["analyst", "analyst", "audit"])
+        self.assertIn("missing from .build_wheel/cells/analyst/out/draw: figures (empty)", runner.requests[1].prompt)
+
     def test_a_revised_report_replaces_the_messages_of_earlier_review_rounds(self):
         plan = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}])
         analyst = plan.roles["analyst"]
@@ -632,9 +650,52 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("replicates prior work", second_lock.prompt)
         self.assertIn("cells/coordinator/out/lock.before-iteration-2/", second_lock.prompt)  # where its earlier outputs went
         self.assertEqual((first_lock.session_id, second_lock.session_id), ("run1-coordinator-lock", "run1-coordinator-lock-i2"))
-        second_slow = [item for item in runner.requests if item.task.id == "slow"][1]  # a compartment: the note, not the reason
-        self.assertIn("use the 2018 wave", second_slow.prompt)
-        self.assertNotIn("replicates prior work", second_slow.prompt)
+        second_slow = [item for item in runner.requests if item.task.id == "slow"][1]  # a compartment after the target: neither
+        self.assertIn("work it depends on was redone", second_slow.prompt)
+        self.assertIn("cells/analyst/out/slow.before-iteration-2/", second_slow.prompt)  # moved once it finished
+        for hidden in ("use the 2018 wave", "replicates prior work"):
+            self.assertNotIn(hidden, second_slow.prompt)
+
+    def test_only_the_task_the_work_goes_back_to_hears_the_note_and_unrun_tasks_start_as_new(self):
+        plan = compartment_plan(
+            [
+                {"id": "measure", "role": "lab", "prompt": "measure"},
+                {"id": "fit", "role": "stats", "prompt": "fit", "depends_on": ["measure"]},
+                {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["fit"], "gate": {"may_rerun_from": ["measure"], "approve": "auto"}},
+                {"id": "plot", "role": "stats", "prompt": "plot", "depends_on": ["check"]},
+            ]
+        )
+
+        seen = []  # whether plot found its own draft when it started
+
+        class Drafting(ScriptedRunner):
+            def run(self, request, role, project_root, runtime_dir):
+                if request.task.id == "plot":
+                    draft = project_root / out_dir("stats", "plot") / "draft.png"
+                    seen.append(draft.exists())
+                    draft.write_text("v1")
+                return super().run(request, role, project_root, runtime_dir)
+
+        rerun = 'BUILD_WHEEL_RERUN {"from":"measure","reason":"wrong cohort","note":"use the 2018 wave"}'
+        runner = Drafting(
+            {
+                "check": [rerun, PASS],
+                "plot": ['BUILD_WHEEL_ESCALATE {"reason":"axis unclear"}', "done"],
+                "decide-plot": ['BUILD_WHEEL_DECISION {"action":"retry","note":"use mm"}'],
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(RunEngine(Path(directory), plan, runner, "run1").run()["status"], "completed")
+        runs = {task: [item.prompt for item in runner.requests if item.task.id == task] for task in ("measure", "fit", "plot")}
+        self.assertIn("Note with the rerun: use the 2018 wave", runs["measure"][1])
+        self.assertNotIn("wrong cohort", runs["measure"][1])
+        self.assertIn("work it depends on was redone", runs["fit"][1])
+        for hidden in ("2018", "wrong cohort"):
+            self.assertNotIn(hidden, runs["fit"][1])
+        for prompt in runs["plot"]:  # it had not run before the rerun, and its retry is no rerun either
+            self.assertNotIn("runs again", prompt)
+            self.assertNotIn("before-iteration", prompt)
+        self.assertEqual(seen, [False, True])  # the retry kept the earlier attempt's work
 
     def test_a_gate_without_exactly_one_valid_decision_fails_instead_of_letting_the_work_through(self):
         plan = study_plan(
@@ -767,7 +828,7 @@ class CompartmentTests(unittest.TestCase):
 
     def test_outputs_reach_only_the_tasks_that_take_them_and_a_missing_one_fails_the_task(self):
         class Delivering(FakeRunner):
-            """The lab writes bp.csv each time, but its log only on its second attempt."""
+            """The lab writes bp.csv each time, but its log only on its third call, after its extra turn."""
 
             roles = {}
 
@@ -776,7 +837,7 @@ class CompartmentTests(unittest.TestCase):
                 if request.task.id == "measure":
                     out = project_root / out_dir("lab", "measure")
                     (out / "bp.csv").write_text("120")
-                    if any(item.task.id == "measure" for item in self.requests):
+                    if sum(item.task.id == "measure" for item in self.requests) == 2:
                         (out / "log.txt").write_text("ok")
                 return super().run(request, role, project_root, runtime_dir)
 
@@ -793,8 +854,13 @@ class CompartmentTests(unittest.TestCase):
             copied = sorted(path.name for path in (root / ".build_wheel/cells/stats/in/model").iterdir())
             self.assertEqual((root / ".build_wheel/cells/stats/in/model/bp.csv").read_text(), "120")
             failures = [event["detail"] for event in read_events(root) if event["event"] == "task_failed"]
-        self.assertEqual([item.task.id for item in runner.requests], ["measure", "decide-measure", "measure", "model"])
+        self.assertEqual([item.task.id for item in runner.requests], ["measure", "measure", "decide-measure", "measure", "model"])
         self.assertEqual(failures, ["declared outputs missing from .build_wheel/cells/lab/out/measure: log.txt"])
+        extra = runner.requests[1]  # the same session, told what is missing and what is there
+        self.assertEqual(extra.session_id, runner.requests[0].session_id)
+        self.assertIn("missing from .build_wheel/cells/lab/out/measure: log.txt. That folder holds: bp.csv.", extra.prompt)
+        decision = runner.requests[2].prompt  # counted on disk, not taken from the report
+        self.assertIn("- bp.csv: 3 bytes\n- log.txt: missing", decision)
         self.assertEqual(copied, ["bp.csv"])
         self.assertTrue(runner.requests[-1].system.startswith(CELL_RULES))
         model = runner.requests[-1].system + runner.requests[-1].prompt

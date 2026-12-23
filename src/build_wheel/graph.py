@@ -58,6 +58,12 @@ def _stop_reason(output: str) -> str | None:
     return parse_escalation(output) or parse_blocked(output)
 
 
+def _delivered(path: Path) -> bool:
+    if path.is_dir():
+        return any(item.is_file() for item in path.rglob("*"))
+    return path.is_file() and path.stat().st_size > 0
+
+
 def _fingerprint(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -273,23 +279,26 @@ class RunEngine:
         instance = min(set(range(1, role.instances + 1)) - used)
         earlier, new = self.messages.for_role(task.role)
         rerun = self._last_reset(task.id)
-        out = self.project_root / out_dir(task.role, task.id)
-        if rerun:
-            kept = f"{out_dir(task.role, task.id)}.before-iteration-{rerun['iteration']}"
-            if out.exists() and not (self.project_root / kept).exists():
-                out.rename(self.project_root / kept)  # declared outputs keep their names, so the superseded ones move aside
-            if is_core(role):
-                preface = (
-                    f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
-                    f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded; "
-                    f"its earlier outputs were moved to {kept}/. Keep earlier results for the record, put the new results alongside, "
-                    "and say what changed."
-                )
-            else:  # a compartment hears only the note, not which gate objected or why
-                preface = (
-                    f"This task runs again; its earlier results are superseded and kept in {kept}/. "
-                    + (f"Note with the rerun: {rerun['note']}" if rerun.get("note") else "Redo it and say what changed.")
-                )
+        kept = f"{out_dir(task.role, task.id)}.before-iteration-{rerun['iteration']}" if rerun else ""
+        if rerun and not (self.project_root / kept).exists():
+            rerun = None  # it had not run before the rerun, so it starts as new
+        if rerun and is_core(role):
+            preface = (
+                f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
+                f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded; "
+                f"its earlier outputs were moved to {kept}/. Keep earlier results for the record, put the new results alongside, "
+                "and say what changed."
+            )
+        elif rerun and task.id == rerun["from"]:  # a compartment hears only the note, not which gate objected or why
+            preface = (
+                f"This task runs again; its earlier results are superseded and kept in {kept}/. "
+                + (f"Note with the rerun: {rerun['note']}" if rerun.get("note") else "Redo it and say what changed.")
+            )
+        elif rerun:  # the note is written for the task the work went back to, and may say what this one must not know
+            preface = (
+                f"This task runs again because work it depends on was redone; its earlier results are superseded and kept in {kept}/. "
+                "Redo it from its current inputs and say what changed."
+            )
         # Who wrote each part: the system prompt gives only the plan's text the user's authority.
         origin = "From the approved plan" if any(item.id == task.id for item in self.plan.tasks) else "Added by the coordinator"
         prompt = f"{preface}\n\n" if rerun else ""
@@ -355,14 +364,32 @@ class RunEngine:
     def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
         """Do the task, reviewed if it has a review, then check that it delivered every declared output."""
         result, reviews, rounds = self._work(request, role)
-        task = request.task
-        if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)):
-            out = self.project_root / out_dir(task.role, task.id)
-            missing = [name for name in task.outputs if not (out / name).exists()]
-            if missing:
-                missing_error = f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}"
-                return replace(result, exit_code=1, error=missing_error), reviews, rounds
+        if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)) and (problem := self._undelivered(request.task)):
+            return replace(result, exit_code=1, error=problem), reviews, rounds
         return result, reviews, rounds
+
+    def _undelivered(self, task: Task) -> str | None:
+        """Which declared outputs the out folder lacks: absent, an empty file, or a folder with no file in it."""
+        out = self.project_root / out_dir(task.role, task.id)
+        missing = [name if not (out / name).exists() else f"{name} (empty)" for name in task.outputs if not _delivered(out / name)]
+        return f"declared outputs missing from {out_dir(task.role, task.id)}: {', '.join(missing)}" if missing else None
+
+    def _deliver(self, request: AgentRequest, role: Role, result: AgentResult, outputs: list[str]) -> AgentResult:
+        """A worker that left out a declared output gets one more turn in its session to deliver it, before a reviewer
+        or the coordinator spends one. Its output joins `outputs`, and its report follows the one it completes."""
+        task = request.task
+        if not result.ok or _stop_reason(result.output) or not (problem := self._undelivered(task)):
+            return result
+        out = self.project_root / out_dir(task.role, task.id)
+        found = ", ".join(sorted(item.name for item in out.iterdir())) if out.is_dir() else ""
+        prompt = (
+            f"Your task is not delivered yet: {problem}. That folder holds: {found or 'nothing'}. "
+            "Put each declared output there under exactly its declared name, with its content, then report what you changed."
+        )
+        fix = replace(request, task=replace(task, prompt=prompt))
+        fixed = self._run_agent(replace(fix, prompt=prompt_for(fix, role, [], [], self._inputs(task))), role)
+        outputs.append(fixed.output)
+        return replace(fixed, report="\n\n".join(part for part in (result.report.strip(), fixed.report.strip()) if part))
 
     def _work(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
         """Run the task's agent and, when the task has a review, its reviewer, round after round until a pass.
@@ -373,10 +400,11 @@ class RunEngine:
         the caller on the main thread.
         """
         result = self._run_agent(request, role)
+        outputs: list[str] = [result.output]
+        result = self._deliver(request, role, result, outputs)
         task, review = request.task, request.task.review
         if review is None:
-            return result, [], [result.output]
-        outputs: list[str] = [result.output]
+            return replace(result, output="\n".join(outputs)), [], outputs
         reviews: list[AgentResult] = []
         round_number = 0
 
@@ -385,6 +413,8 @@ class RunEngine:
             return AgentResult(exit_code, "\n".join(outputs), error, result.report)
 
         while result.ok and not _stop_reason(result.output):
+            if problem := self._undelivered(task):
+                return ended(1, problem), reviews, outputs  # a reviewer cannot pass what isn't there
             round_number += 1
             report = (result.report or result.output).strip()[-REPORT_CHARS:] or "(no report)"
             asked = Task(task.id, review.by, self._review_prompt(task, round_number, report))
@@ -412,6 +442,7 @@ class RunEngine:
             revision_request = replace(request, task=revision)
             result = self._run_agent(replace(revision_request, prompt=prompt_for(revision_request, role, [], [], self._inputs(task))), role)
             outputs.append(result.output)
+            result = self._deliver(request, role, result, outputs)
         return ended(result.exit_code, result.error), reviews, outputs
 
     def _review_prompt(self, task: Task, round_number: int, report: str) -> str:
@@ -515,13 +546,28 @@ class RunEngine:
             {"iteration": iteration, "gate": gate, "from": target, "reason": reason, "note": note, "reset": sorted(reset), "time": time.time()}
         )
         self.reset_at.update(dict.fromkeys(reset, iteration))
+        running = {task.id for task, *_ in self.running.values()}
         for task_id in reset:
             self.failures.pop(task_id, None)
             self._drop_notes(task_id)  # guidance for the superseded attempt
+            if task_id not in running:  # a running one is moved once it finishes
+                self._set_aside(task_id)
         state["completed"] = [task_id for task_id in state["completed"] if task_id not in reset]
         state["pending"] = [task_id for task_id in self.tasks if task_id not in state["completed"]]
         state["blocked"] = [task_id for task_id in state["blocked"] if task_id not in reset]
         self.store.activity.emit("rerun", role=self.tasks[gate].role, task=gate, detail=f"iteration {iteration}: back to {target}: {reason}")
+
+    def _set_aside(self, task_id: str) -> None:
+        """Move the out folder of a task a rerun reset: declared outputs keep their names, so the superseded ones move aside.
+
+        Only here, not when the task starts, so a retry within an iteration keeps the work of its earlier attempt."""
+        task, rerun = self.tasks[task_id], self._last_reset(task_id)
+        if task.role is None or rerun is None:
+            return
+        out = self.project_root / out_dir(task.role, task_id)
+        kept = out.with_name(f"{out.name}.before-iteration-{rerun['iteration']}")
+        if out.exists() and not kept.exists():
+            out.rename(kept)
 
     def _drop_notes(self, task_id: str) -> None:
         self.notes.pop(task_id, None)
@@ -655,6 +701,7 @@ class RunEngine:
         if self.reset_at.get(task_id, 0) > started_in:
             # A rerun reset it while it ran, so this result belongs to an iteration that no longer counts.
             self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="a rerun reset it while it ran")
+            self._set_aside(task_id)
             self._persist(state)
             return state
         if result.report.strip():
@@ -800,11 +847,29 @@ class RunEngine:
     def _situation(self, failed: Task, failure: str) -> str:
         notes = "\n".join(f"- {note}" for note in self.notes.get(failed.id, [])) or "(none)"
         replies = "\n".join(f"- {reply}" for reply in self.replies.get(failed.id, []))
+        holdings = self._holdings(failed) if failed.role and failed.outputs else ""
         return (
             f"Task {failed.id!r}, done by {failed.role}, needs your decision: {failure}\n\n"
-            f"Its prompt:\n{failed.prompt}\n\nNotes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
+            + (f"What its out folder holds now, as the runtime counts it, not as the worker reports it:\n{holdings}\n\n" if holdings else "")
+            + f"Its prompt:\n{failed.prompt}\n\nNotes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
             + (f"The user's answers on this task, which its worker gets verbatim:\n{replies}\n\n" if replies else "")
         )
+
+    def _holdings(self, task: Task) -> str:
+        """Each declared output as it is on disk, with the folder's undeclared entries, so a decision rests on files."""
+        out = self.project_root / out_dir(task.role, task.id)
+        lines = []
+        for name in task.outputs:
+            path = out / name
+            if path.is_dir():
+                files = [item for item in path.rglob("*") if item.is_file()]
+                parts = [f"{len(files)} files, {sum(item.stat().st_size for item in files):,} bytes"]
+                parts += [f"{sub.name}/ {sum(item.is_file() for item in sub.rglob('*'))} files" for sub in sorted(path.iterdir()) if sub.is_dir()]
+                lines.append(f"- {name}/: {'; '.join(parts)}")
+            else:
+                lines.append(f"- {name}: {path.stat().st_size:,} bytes" if path.is_file() else f"- {name}: missing")
+        other = sorted(item.name for item in out.iterdir() if item.name not in task.outputs) if out.is_dir() else []
+        return "\n".join(lines + ([f"- not declared: {', '.join(other)}"] if other else []))
 
     def _recover(self, state: GraphState) -> GraphState:
         """Ask the coordinator how a failed or escalated task goes on. Other agents keep running meanwhile."""

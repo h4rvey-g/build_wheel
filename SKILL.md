@@ -129,10 +129,10 @@ creativity or judgment, and none of the brief.
 Optional fields:
 
 - `outputs: {"<file>": "<format, units, quality bar>"}`: what the task delivers
-  into `.build_wheel/cells/<role>/out/<task>/`; a missing output fails the
-  task. Write every assumption the consumer relies on into the spec (units,
-  columns, time points, precision, quality bar); unwritten assumptions are
-  where parts fail to fit.
+  into `.build_wheel/cells/<role>/out/<task>/`; a missing or empty output
+  gets the worker one more turn, then fails the task. Write every assumption
+  the consumer relies on into the spec (units, columns, time points,
+  precision, quality bar); unwritten assumptions are where parts fail to fit.
 - `inputs: {"<upstream task>": ["<file>", ...]}`: copied into
   `.build_wheel/cells/<role>/in/<task>/` before the task starts, without the
   source's name. Each must be a declared output of a task this one depends on;
@@ -151,7 +151,8 @@ Optional fields:
 - `gate: {"may_rerun_from": ["<upstream task>"], "approve": "human" | "auto"}`:
   the task must end with `BUILD_WHEEL_PASS` or `BUILD_WHEEL_RERUN`, or it fails.
   It may send the work back, rerunning that task and everything after
-  it. Compartments that run again see only the gate's `note`. Keep `human`
+  it. Only that task sees the gate's `note`; compartments after it hear only
+  that work they depend on was redone. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
   analysis plan is locked or results are seen. Give the final QA task a gate
   and make it depend on all other work: `check` refuses a plan without one,
