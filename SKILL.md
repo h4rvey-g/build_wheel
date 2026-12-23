@@ -50,14 +50,23 @@ the questions to the user are only about what the secret contains.
    decide, or do important or hard work (the coordinator, study or system
    design, difficult analysis); `fast` for routine work (fetching, converting,
    assembling, mechanical edits); `alternative` for roles that review or
-   verify others' work, so a model of another vendor and style checks it. The
-   user picks the concrete models per type in the TUI; write a concrete model
-   (`runtime.overrides.<role>`: `model`, `thinking`) only when the user asks
-   for one.
-4. Show every role's prompt, model type, paths, and contacts, every task's
-   inputs and outputs, and name the core roles. Point out where each prompt carries the
-   confidentiality task, as described under Confidentiality in the prompts.
-5. Ask the user to approve the plan. Start agents only after approval.
+   verify others' work, preferably from another vendor. Use `dirty` for the
+   independent plan auditor, not the project QA role.
+   **Settle concrete models now.** Show the user the CLI and model ID for
+   each role and the auditor. Suggest existing choices from the plan or
+   `~/.build_wheel/models.json`; ask for missing choices. Never invent IDs
+   or postpone selection until launch. Write confirmed choices to
+   `runtime.tiers.<tier>.model` in the plan. The auditor always needs
+   `runtime.tiers.dirty.model` for the default CLI. Project roles can use
+   `runtime.overrides.<role>.model`, their tier (pi only), or an explicit
+   shared `runtime.model`. Thinking levels are optional.
+4. Save the original request separately from the draft and run the independent
+   audit under **Before approval**. This starts the auditor, not the project's
+   workers. Tell the user the auditor will see both files.
+5. Show the audited version, its coverage and findings, every role's prompt,
+   model type, paths and contacts, every task's inputs and outputs, and the core
+   roles. Point out where each prompt carries the confidentiality task. Ask
+   for approval of that version. Leave starting the workers to the user.
 
 ## Core and compartments
 
@@ -239,18 +248,45 @@ coordinator, it opens that coordinator session in a float pane
 goes on, and may reopen a completed task upstream to act on the answer. The
 user's words reach the task's worker, and any reopened task, verbatim.
 
-## After approval
+## Before approval
 
-Write the approved plan to `.build_wheel/plan.json`, then check it without
-starting anything:
+Keep `.build_wheel/` private and out of Git. Before drafting, save
+`.build_wheel/requirements.json` from the user's actual words:
 
-```bash
-build-wheel check .
+```json
+{
+  "original_prompt": "The user's request verbatim, with secrets redacted",
+  "clarifications": [{"question": "Where should the result go?", "answer": "results/"}],
+  "approved_changes": []
+}
 ```
 
-Fix every `error:` line and rerun; a coordinator prompt still equal to the
-preset is an error, fixed by writing the confidentiality task into it. Go
-through the `note:` and `warning:` lines with the user:
+Use empty arrays when appropriate. Preserve the original; append exact
+question/answer pairs and only explicit amendments in the user's own words
+as strings in `approved_changes`. Include the meanings of selected options.
+Keep credential references, never values. If the original isn't available,
+ask for it; never infer it from the plan. Confirm the record with the user.
+A blanket plan approval doesn't waive a conflicting requirement.
+
+Write the draft to `.build_wheel/plan.json`. Run `build-wheel check .`:
+it checks structure and concrete model choices first, then starts a fresh
+read-only auditor outside the task graph. Don't add an auditor task. Read
+the coverage, findings, counterexample and questions in the output or
+`.build_wheel/plan-audit.json`.
+
+- Fix structural errors first (including an unchanged coordinator preset).
+  Missing models block the audit. Confirm and save them in this plan;
+  the CLI's default model and an unrecorded global choice don't count.
+- **REVISE:** fix the plan, not the requirements. Recheck the whole plan.
+  After three unsuccessful revisions, show the remaining disagreements
+  to the user and stop.
+- **CLARIFY:** ask the user the specific unresolved questions before changing
+  the goal or success criteria. Record their answers, revise and recheck.
+- **PASS:** show the user the audited plan for final approval. A failed
+  auditor invocation is never approval. Do not edit audit files or repeat
+  an unchanged review to fish for PASS.
+
+Go through the `note:` and `warning:` lines with the user:
 
 - the core roles: confirm the user accepts that each of them sees everything;
 - project roles in the core: move them into compartments;
@@ -259,7 +295,10 @@ through the `note:` and `warning:` lines with the user:
 - outputs no task takes: add the consumer, or drop the output;
 - contact edges that may never deliver: add the dependency or drop the edge.
 
-Tell the user to review and start the run themselves:
+## After approval
+
+If the plan or the requirements change, check again and get approval of
+the new version. Otherwise tell the user to start the run themselves:
 
 ```bash
 build-wheel tui .

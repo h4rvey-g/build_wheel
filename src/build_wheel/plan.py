@@ -63,7 +63,7 @@ def set_role_tier(root: Path, role: str, tier: str) -> None:
 
 
 def models_path() -> Path:
-    """The user's model for each model type, shared by every project; a plan's runtime.tiers overrides it."""
+    """Default model choices copied into new plans by init."""
     return Path.home() / ".build_wheel" / "models.json"
 
 
@@ -79,11 +79,7 @@ def load_models() -> dict[str, dict[str, str]]:
 
 
 def set_tier_model(root: Path | None, tier: str, model: str | None, thinking: str | None) -> None:
-    """Choose a model type's model and thinking level for every project (`root` None) or for one plan.
-
-    No model and no thinking level clears the choice there: a plan then falls back to the user's, the user's to the
-    default model.
-    """
+    """Set or clear a tier in one plan or in the defaults for new plans (root=None)."""
     path = models_path() if root is None else plan_path(root)
     data = json.loads(path.read_text()) if root is not None or path.exists() else {}
     tiers = data if root is None else data.setdefault("runtime", {}).setdefault("tiers", {})
@@ -141,11 +137,6 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     untaken = [f"{task.id}/{name}" for task in plan.tasks for name in task.outputs if (task.id, name) not in taken]
     if untaken:
         findings.append(("warning", f"no task takes these outputs as input, so they reach only core roles: {', '.join(untaken)}"))
-    for name, override in plan.role_runtime.items():
-        cli, level = override.get("cli") or plan.default_cli, override.get("thinking")
-        if level and level not in THINKING.get(cli, ()):
-            choices = f"; use one of {', '.join(THINKING[cli])}" if cli in THINKING else ""
-            findings.append(("error", f"{name}: {cli} takes no thinking level {level!r}{choices}"))
     findings.extend(_model_findings(plan))
     if "coordinator" not in plan.roles:
         findings.append(("warning", "no coordinator, so any failed or escalated task ends the run"))
@@ -209,35 +200,53 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
 
 
 def _model_findings(plan: Plan) -> list[tuple[str, str]]:
-    """What each model type runs on and who uses it, and the model type choices that can't work as meant."""
+    """Every declared role can receive work, including by assignment during a run."""
     findings: list[tuple[str, str]] = []
-    try:
-        defaults = load_models()
-    except PlanError as exc:
-        findings.append(("error", str(exc)))
-        defaults = {}
-    for where, tiers in (("runtime.tiers", plan.tiers), (str(models_path()), defaults)):
-        for tier, entry in tiers.items():
-            if entry.get("thinking") and entry["thinking"] not in THINKING["pi"]:
-                findings.append(("error", f"{where}.{tier}: pi takes no thinking level {entry['thinking']!r}; use one of {', '.join(THINKING['pi'])}"))
-    chosen = {tier: plan.tiers.get(tier, defaults.get(tier, {})) for tier in TIERS}
-    users = {tier: [name for name, role in plan.roles.items() if role.tier == tier] for tier in TIERS}
+    audit_tier = load_preset("plan-auditor").tier
+    users = {tier: [] for tier in TIERS}
+    users[audit_tier].append("plan-auditor")
+    if plan.default_cli not in THINKING:
+        findings.append(("error", "plan audit requires runtime.cli pi, codex or claude"))
+    if not plan.tiers.get(audit_tier, {}).get("model", "").strip():
+        findings.append(("error", f"plan-auditor requires runtime.tiers.{audit_tier}.model; choose it before check"))
+
+    def check_level(source: str, cli: str, level: str | None) -> None:
+        if level and level not in THINKING.get(cli, ()):
+            choices = f"; use one of {', '.join(THINKING[cli])}" if cli in THINKING else ""
+            findings.append(("error", f"{source}: {cli} takes no thinking level {level!r}{choices}"))
+
+    for tier, entry in plan.tiers.items():
+        check_level(f"runtime.tiers.{tier}", plan.default_cli if tier == audit_tier else "pi", entry.get("thinking"))
+
+    direct = []
+    for name, role in plan.roles.items():
+        runtime = plan.runtime_for(name)
+        cli, model = runtime["cli"], runtime["model"]
+        override = plan.role_runtime.get(name, {})
+        tier = role.tier if cli == "pi" and not override.get("model") else None
+        if override.get("thinking") or (tier == audit_tier and cli != plan.default_cli):
+            check_level(name, cli, runtime["thinking"])
+        if cli not in THINKING:
+            findings.append(("error", f"{name}: cannot pass a model to unsupported CLI {cli!r}"))
+        if not (model or "").strip():
+            key = f"runtime.tiers.{tier}.model or " if tier else ""
+            findings.append(("error", f"{name}: no model selected in the plan; set {key}runtime.overrides.{name}.model or runtime.model"))
+        if tier and plan.tiers.get(tier, {}).get("model"):
+            users[tier].append(name)
+        elif model:
+            direct.append(f"{name} ({cli}): {model}")
+
     summary = "; ".join(
-        f"{tier} {chosen[tier].get('model') or 'not chosen, so the default model'}"
-        + (f" · thinking {chosen[tier]['thinking']}" if chosen[tier].get("thinking") else "")
-        + (" (this plan)" if tier in plan.tiers else "")
-        + f": {', '.join(users[tier]) or 'no roles'}"
-        for tier in TIERS
+        f"{tier} {plan.tiers.get(tier, {}).get('model') or 'not chosen'}"
+        + (f" · thinking {plan.tiers[tier]['thinking']}" if plan.tiers.get(tier, {}).get("thinking") else "")
+        + f": {', '.join(users[tier])}"
+        for tier in TIERS if users[tier]
     )
-    findings.append(("note", f"model types, chosen with m on the project row: {summary}"))
-    untyped = [name for name, role in plan.roles.items() if role.tier is None]
-    if untyped:
-        findings.append(("warning", f"no model type ({', '.join(TIERS)}), so the default model: {', '.join(untyped)}"))
-    elsewhere = [name for name, role in plan.roles.items() if role.tier and (plan.role_runtime.get(name, {}).get("cli") or plan.default_cli) != "pi"]
-    if elsewhere:
-        findings.append(("warning", f"model types pick pi models, so these roles on another CLI ignore theirs: {', '.join(elsewhere)}"))
-    vendor = {tier: (chosen[tier].get("model") or "").partition("/")[0] if "/" in (chosen[tier].get("model") or "") else None for tier in TIERS}
-    same = [tier for tier in ("smart", "fast") if vendor["alternative"] and vendor[tier] == vendor["alternative"]]
+    findings.append(("note", f"model types in plan: {summary}"))
+    if direct:
+        findings.append(("note", f"models from runtime.model or overrides: {'; '.join(direct)}"))
+    vendor = {tier: entry.get("model", "").partition("/")[0] for tier, entry in plan.tiers.items() if "/" in entry.get("model", "")}
+    same = [tier for tier in ("smart", "fast") if users[tier] and vendor.get("alternative") and vendor.get(tier) == vendor["alternative"]]
     if users["alternative"] and same:
         findings.append(("warning", f"alternative runs on {vendor['alternative']}, like {' and '.join(same)}; pick another vendor so its reviews see the work differently"))
     return findings

@@ -94,11 +94,20 @@ class GraphTests(unittest.TestCase):
             RunEngine(root, plan, runner, "run1").run()
         self.assertEqual([(item.model, item.thinking) for item in runner.requests], [(None, None), ("opus", "high")])
 
-    def test_an_agent_runs_on_its_roles_model_type_as_chosen_for_every_project(self):
+    def test_clearing_the_model_during_a_run_keeps_the_checked_choice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = replace(self.make_plan(), default_model="approved")
+            save_plan(plan_path(root), self.make_plan())  # incomplete edit before the next task
+            runner = FakeRunner()
+            RunEngine(root, plan, runner, "run1").run()
+            self.assertEqual([request.model for request in runner.requests], ["approved", "approved"])
+
+    def test_an_agent_uses_the_planned_tier_even_if_the_global_model_changes(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("build_wheel.plan.models_path", return_value=Path(directory) / "models.json"):
             root = Path(directory)
-            (root / "models.json").write_text(json.dumps({"fast": {"model": "openai/mini", "thinking": "low"}}))
-            plan = self.make_plan()
+            (root / "models.json").write_text(json.dumps({"fast": {"model": "other/model"}}))
+            plan = replace(self.make_plan(), tiers={"fast": {"model": "openai/mini", "thinking": "low"}})
             save_plan(plan_path(root), plan)
             runner = FakeRunner()
             RunEngine(root, plan, runner, "run1").run()

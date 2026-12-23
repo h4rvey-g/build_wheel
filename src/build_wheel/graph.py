@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
 from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, report_file, run_order, task_problem
-from .plan import load_models, load_plan, plan_path
+from .plan import load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
     DECISION_PREFIX,
@@ -143,6 +143,7 @@ class RunEngine:
         self.plan = plan
         self.runner = runner
         self.run_id = run_id
+        self.audit_id: str | None = None
         self.store = store or RunStore(project_root)
         self.messages = MessageStore(project_root)
         self.tasks = {task.id: task for task in plan.tasks}
@@ -170,6 +171,7 @@ class RunEngine:
             task = Task.from_dict(raw_task)
             if task.id not in self.tasks:
                 self.tasks[task.id] = task
+        self.audit_id = persisted.get("audit_id")
         self.assignments = dict(persisted.get("assignments", {}))
         for task_id, role in self.assignments.items():
             if task_id in self.tasks and self.tasks[task_id].role is None:  # a role written into the plan since wins
@@ -197,6 +199,7 @@ class RunEngine:
             {
                 "status": state.get("status", "unknown"),
                 "run_id": self.run_id,
+                "audit_id": self.audit_id,
                 "completed": state.get("completed", []),
                 "pending": state.get("pending", []),
                 "dynamic_tasks": [
@@ -441,24 +444,22 @@ class RunEngine:
         return f"{self.run_id}-{name}-{task_id}" + (f"-i{rerun['iteration']}" if rerun else "")
 
     def _request_for(self, task: Task, role: Role, prompt: str, session: str | None = None) -> AgentRequest:
-        plan = self.plan
-        try:  # reread, so a model chosen in the TUI reaches the next agent this run starts
+        runtime = self.plan.runtime_for(task.role)
+        try:  # A live edit can select another model, but clearing it must not select the CLI default.
             live = load_plan(plan_path(self.project_root))
-            plan = live if task.role in live.roles else plan
+            if task.role in live.roles:
+                choice = live.runtime_for(task.role)
+                if choice["cli"] == runtime["cli"] and (choice["model"] or "").strip():
+                    runtime = choice
         except PlanError:
             pass  # missing or mid-edit: keep what the run started with
-        try:
-            defaults = load_models()
-        except PlanError:
-            defaults = {}  # check reports the broken file; agents get the default model meanwhile
-        runtime = plan.runtime_for(task.role, defaults)
         return AgentRequest(
             role_name=task.role,
             task=task,
             prompt=prompt,
             session_id=session or self._session(task.role, task.id),
             model=runtime["model"],
-            cli=self.plan.role_runtime.get(task.role, {}).get("cli") or self.plan.default_cli,  # the CLI the run started with
+            cli=runtime["cli"],
             thinking=runtime["thinking"],
             system=system_prompt(task.role, role),
         )

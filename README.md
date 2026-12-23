@@ -52,28 +52,30 @@ Project idea: <describe the project>
 Inspect the current directory first. Ask me focused questions until the scope,
 goals, acceptance checks, where the deliverables go in the project, what the
 compartments must not learn, who belongs to the core, CLI/model choice, and
-runtime constraints are clear. Do not write
+runtime constraints are clear. Confirm the concrete models for all roles
+and the independent plan auditor before checking the plan. Do not write
 application code or start workers yet.
 
-Then propose one combined plan showing every role's prompt, paths, contact
-list, and every task's dependencies, inputs, and outputs, and name the core
-roles. Wait for my approval. After I
-approve, write the approved .build_wheel/plan.json and run:
+Record my original request and answers in .build_wheel/requirements.json
+without credentials. Confirm the record with me. Write the proposed plan to
+.build_wheel/plan.json and run build-wheel check . for the independent audit.
+Fix gaps in the plan; ask me about conflicts or changes to my requirements.
 
-build-wheel check .
-
-Fix any errors it reports. Do not run build-wheel start until I explicitly
-start the run.
+Show me the audited plan and findings, including every role's prompt, paths,
+contacts and every task's dependencies, inputs and outputs. Name the core
+roles. Wait for my approval. I will start the run myself.
 ```
 
-The agent will ask clarification questions when the idea is incomplete, then
-show the proposed plan. After approval, the project contains the ready-to-run
-plan; the run adds `state.json` and `activity.jsonl` next to it:
+The auditor reviews the proposed work before approval. The project workers
+start only when you start the run. Keep this directory private and Git-ignored:
 
 ```text
 my-project/
 └── .build_wheel/
-    └── plan.json
+    ├── requirements.json  # user's words, clarifications and explicit changes
+    ├── plan.json          # executable plan
+    ├── plan-audit.json    # latest completed review
+    └── plan-history/      # per-review snapshots and evidence
 ```
 
 Review, start, and watch the autonomous run yourself:
@@ -104,13 +106,84 @@ wired into v1 yet, so a Linux run fails rather than silently restricting
 network access. A real run also requires the selected coding CLI to be installed
 and logged in.
 
+## Choose models during planning
+
+Before `check`, set concrete model IDs in `.build_wheel/plan.json`. For example,
+replace the IDs below with ones available to your CLI:
+
+```json
+{
+  "runtime": {
+    "cli": "pi",
+    "tiers": {
+      "smart":       {"model": "provider/planner"},
+      "fast":        {"model": "provider/worker"},
+      "alternative": {"model": "another-provider/reviewer"},
+      "dirty":       {"model": "provider/plan-auditor"}
+    }
+  }
+}
+```
+
+The coordinator uses `smart`, the integrator `fast`, and QA `alternative`.
+The independent plan auditor **requires** `runtime.tiers.dirty.model` for
+the plan's default CLI, including Claude Code and Codex. It never inherits
+the QA or shared model. A thinking level is optional.
+
+For each declared project role, the order is `runtime.overrides.<role>.model`,
+then its tier's model (pi only), then an explicit shared `runtime.model`.
+You don't have to fill unused tiers. An unresolved model blocks `check`
+**before any model call**. The check validates the selection, not provider
+availability. You can edit JSON or use `m` in the TUI before checking.
+
+## Plan audit
+
+For a new project, `build-wheel init .` creates both input templates. For
+an existing plan, add `.build_wheel/requirements.json` before the next start
+or resume. Record the user's request separately from the planner's brief:
+
+```json
+{
+  "original_prompt": "Generate a PDF report and revise it until a reviewer approves it.",
+  "clarifications": [{"question": "Destination?", "answer": "results/report.pdf"}],
+  "approved_changes": []
+}
+```
+
+Redact credentials. Preserve the original wording and append only explicit
+changes as user statements. The CLI cannot authenticate a transcript:
+review this file before approving the plan.
+
+`build-wheel check .` performs local structural checks first. If they pass,
+it makes a **fresh model call** in a separate session. The built-in auditor
+can read only the two input snapshots inside the project, cannot write to
+the project and is not a task in the plan. It uses the plan's default CLI
+(pi, Claude Code or Codex) with the `dirty` model selected in the plan.
+The same sandbox and provider trust limits described above
+apply. Don't put secrets in either file.
+
+The auditor maps the requirements to tasks and evidence, then looks for a
+path where every gate passes but the user goal is unmet. For example, a
+reproducible negative study doesn't satisfy a request to continue exploring
+until a novel lead is found. Limits and the outcome when no lead qualifies
+need explicit agreement.
+
+- **PASS** (exit 0): review the exact version before starting it.
+- **REVISE** (exit 2): repair the plan and check again.
+- **CLARIFY** (exit 2): resolve the questions with the user, record the
+  answers and check again. Do not silently weaken the goal.
+
+Missing inputs, errors and ambiguous replies also block launch. The TUI
+project row shows the saved review. Starting or resuming checks the SHA-256
+hashes of the effective plan and requirements locally without another model
+call. Editing either input (including in-plan model settings) requires a
+fresh check before the next launch. The background runner verifies the same
+audit again. This covers the starting plan, not tasks added during execution.
+
 ## Lifecycle
 
-The skill creates and gets approval for `.build_wheel/plan.json`. The CLI then
-checks and runs that plan:
-
 ```bash
-build-wheel check .   # validate and flag plan problems; changes nothing
+build-wheel check .   # validate, run the independent auditor and save the verdict
 build-wheel start .   # start, or continue a stopped, failed, blocked, or crashed run
 build-wheel tui .     # review, start, and watch the run
 build-wheel status .  # raw run state as JSON
@@ -214,28 +287,20 @@ The footer shows the available actions: `s` start or continue, `x` stop,
 first) blocked task, `e` edit the plan, `m` choose models (below). Starting,
 stopping, and deciding take two presses.
 
-Every role has a model type, `"tier"` in its plan entry, set when the plan is
-written: `smart` for planning, important or hard work, `fast` for routine work,
-and `alternative`, a model of another vendor and style than the other two, for
-reviews. The presets are coordinator `smart`, integrator `fast`, qa
-`alternative`. You choose what each type runs on with `m` on the project row:
-pick a type, filter pi's models (`pi --list-models`) by typing, or type any
-model id, then a thinking level, and save it for all projects
-(`~/.build_wheel/models.json`) or this project only (`runtime.tiers` in the
-plan, which wins). Saving for all projects also drops this project's choice.
+On the project row, `m` selects the model for a tier. For pi you can filter
+the list or type a model ID, then save it for this plan only or for this plan
+and future projects. `init` copies the defaults in `~/.build_wheel/models.json`
+into the new plan. Subsequent changes to the defaults don't change existing
+plans. For an older project, confirm and save each missing choice in the plan.
 
-`m` on a role puts it on another type, or gives it a model of its own
-(`runtime.overrides.<role>`: `model`, `thinking`), which replaces its type's
-until you put it back on a type. A role without a chosen model falls back to
-`runtime.model`, then the CLI's own default. Types pick pi models, so a role on
-another CLI ignores its type, and `m` asks it for a model id. Choices work
-during a run: the next agent a role starts uses them, and agents already
-running keep theirs. The project row's plan check lists each type's model and
-roles, and warns about a role without a type or an alternative that shares a
-vendor with smart or fast. build_wheel passes the level as `--thinking` to pi,
-`--effort` to Claude Code, and `-c model_reasoning_effort` to Codex; `check`
-rejects a level the role's CLI doesn't take. Other CLIs get neither model nor
-thinking level. Runner output goes to
+On a role, `m` selects its tier or an individual model. Explicit live model
+changes apply to the next agent, not one already running. After a plan edit,
+run `check` again before the next start or resume. The project row shows the
+planned models and flags missing choices. Thinking levels are passed as
+`--thinking` to pi, `--effort` to Claude Code and `-c model_reasoning_effort`
+to Codex.
+
+Runner output goes to
 `.build_wheel/runner.log`. pi transcripts go
 to `~/.build_wheel/sessions/<run>/<role>`, one session per task and iteration:
 retries and review rounds continue it, while another task, or the same task in

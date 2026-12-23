@@ -12,8 +12,9 @@ from pathlib import Path
 
 from .activity import RunStore
 from .graph import RunEngine
-from .models import PlanError
-from .plan import check_plan, load_plan, plan_path, template_plan
+from .models import Plan, PlanError
+from .plan import check_plan, load_models, load_plan, plan_path, template_plan
+from .plan_audit import REQUIREMENTS, audit_findings, load_audit, run_audit
 from .runner import SubprocessRunner, user_messages
 from .skills import default_skill_dir, install_skills
 
@@ -27,8 +28,22 @@ def cmd_init(root: Path) -> int:
     if target.exists():
         print(f"plan already exists: {target}", file=sys.stderr)
         return 2
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(template_plan(), indent=2) + "\n")
+    data = template_plan()
+    try:
+        defaults = load_models()
+    except (OSError, PlanError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if defaults:
+        data["runtime"]["tiers"] = defaults
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    requirements = target.parent / REQUIREMENTS
+    if not requirements.exists():
+        with requirements.open("x") as stream:
+            json.dump({"original_prompt": "", "clarifications": [], "approved_changes": []}, stream, indent=2)
+            stream.write("\n")
+    target.write_text(json.dumps(data, indent=2) + "\n")
+    print(requirements)
     print(target)
     return 0
 
@@ -38,26 +53,43 @@ class LaunchError(RuntimeError):
 
 
 def cmd_check(root: Path) -> int:
+    def show(findings: list[tuple[str, str]]) -> bool:
+        for level, message in findings:
+            print(f"{level}: {message}")
+        return not any(level == "error" for level, _ in findings)
+
     try:
         plan = load_plan(plan_path(root))
-    except PlanError as exc:
+        if not show(check_plan(plan, root)):
+            return 2
+        print("Checking the plan against the original requirements with an independent auditor…", flush=True)
+        run_audit(root, plan)
+        if not show(audit_findings(root, plan)):
+            return 2
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
-    findings = check_plan(plan, root)
-    for level, message in findings:
-        print(f"{level}: {message}")
-    if any(level == "error" for level, _ in findings):
         return 2
     print(f"ok: {len(plan.tasks)} tasks, {len(plan.roles)} roles")
     return 0
 
 
+def checked_plan(root: Path) -> tuple[Plan, str]:
+    try:
+        plan = load_plan(plan_path(root))
+        errors = [message for level, message in check_plan(plan, root) if level == "error"]
+        if errors:
+            raise LaunchError("; ".join(errors))
+        audit = load_audit(root, plan)
+    except (OSError, ValueError) as exc:
+        raise LaunchError(str(exc)) from exc
+    if audit["verdict"] != "PASS":
+        raise LaunchError(f"plan audit {audit['verdict']}: {audit['summary']}; resolve it and run build-wheel check")
+    return plan, audit["audit_id"]
+
+
 def launch(root: Path) -> tuple[str, subprocess.Popen]:
     """Start a detached run, or continue a stopped, failed, blocked, or crashed one."""
-    plan = load_plan(plan_path(root))
-    errors = [message for level, message in check_plan(plan, root) if level == "error"]
-    if errors:
-        raise LaunchError("; ".join(errors))
+    _, audit_id = checked_plan(root)
     store = RunStore(root)
     state = store.load()
     if state.get("status") == "running" and store.runner_alive():
@@ -65,7 +97,7 @@ def launch(root: Path) -> tuple[str, subprocess.Popen]:
     if state.get("status") == "completed":
         raise LaunchError("run already completed")
     run_id = state.get("run_id") or uuid.uuid4().hex[:12]
-    state.update({"status": "running", "run_id": run_id, "started_at": time.time()})
+    state.update({"status": "running", "run_id": run_id, "started_at": time.time(), "audit_id": audit_id})
     store.save(state)
     store.clear_stop()
     command = [sys.executable, "-m", "build_wheel.cli", "_run", str(root)]
@@ -90,11 +122,13 @@ def cmd_start(root: Path) -> int:
 
 def cmd_run(root: Path) -> int:
     try:
-        plan = load_plan(plan_path(root))
-    except PlanError as exc:
+        plan, audit_id = checked_plan(root)
+        state = RunStore(root).load()
+        if state.get("audit_id") != audit_id:
+            raise LaunchError("the audit changed after launch; review the plan and start again")
+    except (PlanError, LaunchError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    state = RunStore(root).load()
     run_id = state.get("run_id") or uuid.uuid4().hex[:12]
     runner = SubprocessRunner(plan.default_cli, run_id)
     if sys.platform == "darwin":

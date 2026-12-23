@@ -9,8 +9,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from audit_fixture import pass_audit, verdict
+
 from build_wheel.activity import RunStore
 from build_wheel.cli import main
+from build_wheel.runner import SubprocessRunner
 
 # the user's own ~/.build_wheel/models.json stays out of the tests
 mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
@@ -22,8 +25,13 @@ def make_checked_project(root: Path, tasks=()) -> None:
     plan = json.loads((root / ".build_wheel" / "plan.json").read_text())
     plan["project"] = {"brief": "demo", "acceptance": ["works"]}
     plan["roles"]["coordinator"]["prompt"] = "Coordinate. Secret: the whole job."
-    plan["tasks"] = list(tasks)
+    plan["tasks"] = list(tasks) or [
+        {"id": "build", "role": "integrator", "prompt": "build"},
+        {"id": "verify", "role": "qa", "prompt": "verify", "depends_on": ["build"], "gate": {"may_rerun_from": ["build"]}},
+    ]
     (root / ".build_wheel" / "plan.json").write_text(json.dumps(plan))
+    if plan["tasks"][-1].get("gate"):
+        pass_audit(root, "verify")
 
 
 class CliTests(unittest.TestCase):
@@ -33,8 +41,9 @@ class CliTests(unittest.TestCase):
             self.assertEqual(main(["init", str(root)]), 0)
             self.assertEqual(main(["check", str(root)]), 2)
             make_checked_project(root)
-            self.assertEqual(main(["check", str(root)]), 0)
-            self.assertEqual(main(["prepare", str(root)]), 0)  # old name still works
+            with mock.patch.object(SubprocessRunner, "run", return_value=verdict()):
+                self.assertEqual(main(["check", str(root)]), 0)
+                self.assertEqual(main(["prepare", str(root)]), 0)  # old name still works
             self.assertEqual(main(["status", str(root)]), 0)
 
     def test_check_without_a_plan_creates_nothing(self):
@@ -142,6 +151,8 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_checked_project(root)
+            audit_id = json.loads((root / ".build_wheel/plan-audit.json").read_text())["audit_id"]
+            RunStore(root).save({"audit_id": audit_id, "run_id": "r1"})
             with (
                 mock.patch("build_wheel.cli.sys.platform", "darwin"),
                 mock.patch("build_wheel.cli.subprocess.Popen") as popen,

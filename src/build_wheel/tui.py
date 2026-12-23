@@ -27,6 +27,7 @@ from .activity import RunStore
 from .cli import LaunchError, decide, launch, reply
 from .models import TIERS, Plan, PlanError, Task, ancestors, effective_role, manual_dir, out_dir, report_file, run_order
 from .plan import check_plan, load_models, load_plan, plan_path, set_role_runtime, set_role_tier, set_tier_model
+from .plan_audit import audit_findings
 from .runner import THINKING, pi_models
 
 TASK_STYLE = {
@@ -106,7 +107,6 @@ class RunView:
     iteration: int = 1
     proposal: dict | None = None  # a rerun waiting for a person
     asked: dict[str, dict] = field(default_factory=dict)  # task id -> the coordinator session that asked the person about it
-    models: dict[str, dict[str, str]] = field(default_factory=dict)  # the user's model for each model type
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -148,10 +148,7 @@ def load_view(root: Path, now: float | None = None) -> RunView:
         view.error = str(exc)
         return view
     view.findings = check_plan(view.plan, root)
-    try:
-        view.models = load_models()
-    except PlanError:
-        pass  # the plan check reports it
+    view.findings.extend(audit_findings(root, view.plan))
     static_ids = {task.id for task in view.plan.tasks}
     tasks = list(view.plan.tasks)
     for raw in state.get("dynamic_tasks", []):
@@ -265,7 +262,7 @@ def render_header(view: RunView) -> Text:
     done = sum(item.status == "done" for item in view.tasks)
     total = len(view.tasks)
     if view.status == "not started":
-        model = view.plan.default_model or "default model"
+        model = view.plan.default_model or "per-role models"
         text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model}" + (f" · {view.plan.parallel} at once" if view.plan.parallel else ""))
     else:
         filled = round(16 * done / total) if total else 16
@@ -379,9 +376,9 @@ def role_rows(view: RunView) -> list[tuple[str, tuple[Text, ...]]]:
 
 def _runtime_line(view: RunView, role: str) -> str:
     plan = view.plan
-    runtime = plan.runtime_for(role, view.models)
+    runtime = plan.runtime_for(role)
     kind = "own model" if plan.role_runtime.get(role, {}).get("model") else plan.roles[role].tier or "no model type"
-    return f"{runtime['cli']} · {kind} · {_choice(runtime, 'default model')}"
+    return f"{runtime['cli']} · {kind} · {_choice(runtime, 'model required')}"
 
 
 def render_role(view: RunView, name: str) -> Text:
@@ -693,7 +690,7 @@ def _choice(entry: dict[str, str], unset: str) -> str:
 class ModelScreen(ModalScreen[tuple[str | None, str | None, bool] | None]):
     """Pick a model from pi's list, or type one, then a thinking level. Enter moves on, and saves on the last list.
 
-    Returns (model, thinking, for this project only), None for either meaning the default; None when cancelled.
+    Returns (model, thinking, for this project only). A None model clears the choice; None alone cancels.
     `here` None asks nothing about where to save; otherwise it preselects this project.
     """
 
@@ -715,13 +712,13 @@ class ModelScreen(ModalScreen[tuple[str | None, str | None, bool] | None]):
                 yield Input(placeholder="type to filter pi's models, or a model id")
                 yield OptionList(id="models")
             else:
-                yield Input(self.model or "", placeholder=f"model id; empty: {self.cli}'s default")
+                yield Input(self.model or "", placeholder="model id; empty clears this choice")
             yield Label("Thinking")
             yield OptionList("default", *THINKING[self.cli], id="thinking")
             if self.here is not None:
                 yield Label("Save for")
-                yield OptionList("all projects", "this project only", id="scope")
-            yield Static("Type to filter · Enter next · Tab moves · Esc cancels\nApplies to the next agent a role starts.", classes="hint")
+                yield OptionList("this project and future plans", "this project only", id="scope")
+            yield Static("Type to filter · Enter next · Tab moves · Esc cancels\nRun build-wheel check after edits before starting or resuming.", classes="hint")
 
     def on_mount(self) -> None:
         self.query_one("#runtime").border_title = self.title_text
@@ -739,11 +736,11 @@ class ModelScreen(ModalScreen[tuple[str | None, str | None, bool] | None]):
         words = text.lower().split()
         found = [(model, about) for model, about in self.candidates if all(word in model.lower() for word in words)]
         typed = [(text.strip(), "as typed")] if text.strip() and text.strip() not in dict(self.candidates) else []
-        rows = [(None, "default"), *found, *typed]
+        rows = [(None, "clear"), *found, *typed]
         self.shown = [model for model, _ in rows]
         options = self.query_one("#models", OptionList)
         options.clear_options()
-        options.add_options([Text.assemble(model or "default", (f"  {about}" if model else "  no choice here", "dim")) for model, about in rows])
+        options.add_options([Text.assemble(model or "clear", (f"  {about}" if model else "  remove this choice", "dim")) for model, about in rows])
         options.highlighted = 1 if len(rows) > 1 and words else 0
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -764,7 +761,7 @@ class ModelScreen(ModalScreen[tuple[str | None, str | None, bool] | None]):
             model = self.query_one(Input).value.strip() or None
         thinking = self.query_one("#thinking", OptionList)
         level = thinking.get_option_at_index(thinking.highlighted or 0).prompt
-        here = self.here is not None and self.query_one("#scope", OptionList).highlighted == 1
+        here = self.here is None or self.query_one("#scope", OptionList).highlighted == 1
         self.dismiss((model, None if level == "default" else level, here))
 
 
@@ -778,7 +775,7 @@ class RoleModelScreen(ModalScreen[str | None]):
         super().__init__()
         plan, self.role = view.plan, role
         own = plan.role_runtime.get(role, {})
-        self.rows = [(tier.title(), _choice(plan.tiers.get(tier, view.models.get(tier, {})), "default model")) for tier in TIERS]
+        self.rows = [(tier.title(), _choice(plan.tiers.get(tier, {}), plan.default_model or "model required")) for tier in TIERS]
         self.rows.append(("Own model", _choice(own, "pick one…") if own.get("model") else "pick one…"))
         self.current = len(TIERS) if own.get("model") else TIERS.index(plan.roles[role].tier) if plan.roles[role].tier else 0
 
@@ -796,7 +793,7 @@ class RoleModelScreen(ModalScreen[str | None]):
 
 
 class TiersScreen(ModalScreen[None]):
-    """What each model type runs on, for every project or for this one. Enter picks a type's model; Esc closes."""
+    """Set a model in this plan, optionally also as a default for future plans."""
 
     DEFAULT_CSS = "TiersScreen { align: center middle; }" + MODAL_CSS
     BINDINGS = (("escape", "dismiss", "Close"),)
@@ -810,7 +807,7 @@ class TiersScreen(ModalScreen[None]):
             yield OptionList()
             yield Static(
                 "Enter picks a model · Esc closes\nSmart: planning, important or hard work · Fast: routine work · "
-                "Alternative: another vendor and style, for reviews",
+                "Alternative: independent reviews · Dirty: plan auditor",
                 classes="hint",
             )
 
@@ -818,28 +815,32 @@ class TiersScreen(ModalScreen[None]):
         self.query_one("#runtime").border_title = "Model types"
         self._fill()
 
-    def _choices(self) -> tuple[Plan, dict[str, dict[str, str]]]:
-        try:
-            models = load_models()
-        except PlanError:
-            models = {}  # the plan check shows why; saving here writes a fresh file
-        return load_plan(plan_path(self.root)), models
-
     def _fill(self) -> None:
-        plan, models = self._choices()
+        plan = load_plan(plan_path(self.root))
         options = self.query_one(OptionList)
         highlighted = options.highlighted or 0
         options.clear_options()
         for tier in TIERS:
-            where = "this project" if tier in plan.tiers else "all projects" if tier in models else ""
-            options.add_option(Text.assemble(f"{tier.title():<12}", _choice(plan.tiers.get(tier, models.get(tier, {})), "not chosen: the default model"), (f"  {where}", "dim")))
+            entry = plan.tiers.get(tier, {})
+            hint = " · plan-auditor" if tier == "dirty" else ""
+            options.add_option(Text.assemble(f"{tier.title():<12}", _choice(entry, "not chosen"), (hint, "dim")))
         options.highlighted = highlighted
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         tier = TIERS[event.option_index]
-        plan, models = self._choices()
-        entry = plan.tiers.get(tier, models.get(tier, {}))
-        screen = ModelScreen(f"{tier.title()} · pi", "pi", entry.get("model"), entry.get("thinking"), here=tier in plan.tiers)
+        plan = load_plan(plan_path(self.root))
+        cli = plan.default_cli if tier == "dirty" else "pi"
+        if cli not in THINKING:
+            self.app.notify(f"Unsupported plan auditor CLI: {cli}", severity="error")
+            return
+        entry = plan.tiers.get(tier, {})
+        if not entry and cli == "pi":
+            try:
+                entry = load_models().get(tier, {})
+            except (PlanError, OSError):
+                pass  # global defaults are suggestions only
+        scope = tier in plan.tiers if cli == "pi" else None
+        screen = ModelScreen(f"{tier.title()} · {cli}", cli, entry.get("model"), entry.get("thinking"), here=scope)
         self.app.push_screen(screen, lambda result: self._save(tier, result))
 
     def _save(self, tier: str, result: tuple[str | None, str | None, bool] | None) -> None:
@@ -847,9 +848,9 @@ class TiersScreen(ModalScreen[None]):
             return
         model, thinking, here = result
         try:
-            set_tier_model(self.root if here else None, tier, model, thinking)
-            if not here and tier in load_plan(plan_path(self.root)).tiers:
-                set_tier_model(self.root, tier, None, None)  # for all projects includes this one
+            set_tier_model(self.root, tier, model, thinking)
+            if not here:
+                set_tier_model(None, tier, model, thinking)
         except (OSError, ValueError) as exc:  # PlanError and bad JSON are ValueErrors
             self.app.notify(str(exc), severity="error")
             return
@@ -1103,13 +1104,13 @@ class BuildWheelApp(App[None]):
             return False  # a key typed in a dialog must not start, stop or quit the run
         status = self.view.status
         running = status == "running"
-        if action == "start":
-            if status != "not started":
+        if action in ("start", "resume"):
+            # A run blocked on a proposal needs a decision, not a plain continue.
+            resumable = status in ("stopped", "failed", "runner exited") or (status == "blocked" and not self.view.proposal)
+            if action == "start" and status != "not started" or action == "resume" and not resumable:
                 return False
             return True if self.view.plan and not any(level == "error" for level, _ in self.view.findings) else None
         return {
-            # a run blocked on a proposed rerun waits for a or n; continuing alone would only block again
-            "resume": status in ("stopped", "failed", "runner exited") or (status == "blocked" and not self.view.proposal),
             "stop": running and not self.view.stop_requested,
             "approve": bool(self.view.proposal),
             "reject": bool(self.view.proposal),
@@ -1237,13 +1238,13 @@ class BuildWheelApp(App[None]):
             return "project"
         if plan is None or role not in plan.roles:
             return None
-        return role if plan.runtime_for(role, {})["cli"] in THINKING else None
+        return role if plan.runtime_for(role)["cli"] in THINKING else None
 
     def action_runtime(self) -> None:
         role = self._runtime_role()
         if role == "project":
             self.push_screen(TiersScreen(self.root), lambda _: self.refresh_view())
-        elif role is not None and self.view.plan.runtime_for(role, {})["cli"] == "pi":
+        elif role is not None and self.view.plan.runtime_for(role)["cli"] == "pi":
             self.push_screen(RoleModelScreen(self.view, role), lambda choice: self._set_tier(role, choice))
         elif role is not None:
             self._pick_own(role)
@@ -1256,7 +1257,7 @@ class BuildWheelApp(App[None]):
 
     def _pick_own(self, role: str) -> None:
         """A model of the role's own, over its model type."""
-        cli, own = self.view.plan.runtime_for(role, {})["cli"], self.view.plan.role_runtime.get(role, {})
+        cli, own = self.view.plan.runtime_for(role)["cli"], self.view.plan.role_runtime.get(role, {})
         screen = ModelScreen(f"{role} · own model · {cli}", cli, own.get("model"), own.get("thinking"))
         self.push_screen(screen, lambda result: self._save_own(role, result))
 

@@ -11,9 +11,8 @@ class PlanError(ValueError):
 
 
 PLAN_DIR = ".build_wheel"  # the plan, run state, messages and every cell: whoever reads it sees the whole job
-# Model types a role runs on: smart for planning, important or hard work; fast for routine work; alternative, another
-# vendor and style than the other two, for reviews. The user picks each type's model, for every project or one plan.
-TIERS = ("smart", "fast", "alternative")
+# The auditor runs before any project task and has its own required model.
+TIERS = ("smart", "fast", "alternative", "dirty")
 
 
 def parse_tiers(value: Any, where: str) -> dict[str, dict[str, str]]:
@@ -316,18 +315,14 @@ class Plan:
     tasks: tuple[Task, ...]
     parallel: int | None = None  # most tasks at once; None: as many as the roles' instances and write paths allow
     version: int = 1
-    tiers: dict[str, dict[str, str]] = field(default_factory=dict)  # this plan's models for model types, over the user's
+    tiers: dict[str, dict[str, str]] = field(default_factory=dict)
 
-    def runtime_for(self, role: str, defaults: dict[str, dict[str, str]]) -> dict[str, str | None]:
-        """The CLI, model and thinking level the role's next agent gets.
-
-        The role's own model replaces its model type's. A type takes this plan's choice, else the user's `defaults`,
-        and applies to pi roles only, since its models are pi's.
-        """
+    def runtime_for(self, role: str) -> dict[str, str | None]:
+        """Resolve the worker from the plan alone, so a change to user defaults can't change an audited choice."""
         override = self.role_runtime.get(role, {})
         cli = override.get("cli") or self.default_cli
         tier = self.roles[role].tier if role in self.roles else None
-        entry = {} if override.get("model") or cli != "pi" or tier is None else self.tiers.get(tier, defaults.get(tier, {}))
+        entry = {} if override.get("model") or cli != "pi" or tier is None else self.tiers.get(tier, {})
         return {"cli": cli, "model": override.get("model") or entry.get("model") or self.default_model, "thinking": override.get("thinking") or entry.get("thinking")}
 
     @classmethod

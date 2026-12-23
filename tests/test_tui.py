@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from audit_fixture import pass_audit
 from build_wheel.activity import RunStore
 from build_wheel.models import Plan
 from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
@@ -277,10 +278,23 @@ class ViewTests(unittest.TestCase):
 
 
 class AppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_an_unaudited_plan_is_visible_but_cannot_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_project(root)
+            app = BuildWheelApp(root)
+            with mock.patch("build_wheel.tui.launch") as launch:
+                async with app.run_test(size=(120, 40)) as pilot:
+                    self.assertIn("requirements.json", str(app.query_one("#detail-body").render()))
+                    self.assertIsNone(app.check_action("start", ()))
+                    await pilot.press("s", "s")
+                    launch.assert_not_called()
+
     async def test_before_the_run_the_plan_is_shown_and_start_needs_two_presses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_project(root)
+            pass_audit(root, "report")
             app = BuildWheelApp(root)
             with mock.patch("build_wheel.tui.launch", return_value=("r1", mock.Mock())) as launch:
                 async with app.run_test(size=(120, 40)) as pilot:
@@ -420,16 +434,16 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(app.check_action("stop", ()))  # keys in the dialog never reach the run
                 await pilot.press("down", "enter")
                 self.assertEqual(load_plan(plan_path(root)).roles["coordinator"].tier, "fast")
-                self.assertIn("pi · fast · default model", str(app.query_one("#detail-body").render()))
+                self.assertIn("pi · fast · model required", str(app.query_one("#detail-body").render()))
                 # a model of its own: filter pi's list, pick, then a thinking level
-                await pilot.press("m", "down", "down", "enter")
+                await pilot.press("m", "down", "down", "down", "enter")
                 self.assertEqual(app.screen.query_one("#runtime").border_title, "coordinator · own model · pi")
                 await pilot.press("o", "p", "u", "s", "enter", "enter", "down", "down", "down", "down", "enter")
                 self.assertEqual(load_plan(plan_path(root)).role_runtime, {"coordinator": {"model": "anthropic/claude-opus-5-5", "thinking": "medium"}})
                 self.assertIn("pi · own model · anthropic/claude-opus-5-5 · thinking medium", str(app.query_one("#detail-body").render()))
                 await pilot.press("m", "escape")
                 self.assertIn("own model", str(app.query_one("#detail-body").render()))
-                await pilot.press("m", "up", "up", "up", "enter")  # back on a type, its own model gives way
+                await pilot.press("m", "up", "up", "up", "up", "enter")  # back on a type, its own model gives way
                 self.assertEqual((load_plan(plan_path(root)).roles["coordinator"].tier, load_plan(plan_path(root)).role_runtime), ("smart", {}))
                 # the project row sets what each type runs on, for every project by default
                 await pilot.click("#tasks-tab")
@@ -442,7 +456,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("openai/gpt-6.3-astra", str(app.screen.query_one("OptionList").get_option_at_index(0).prompt))
                 # this project only: a typed id pi doesn't list, saved in the plan
                 await pilot.press("down", "enter", "m", "y", "/", "x", "enter", "enter", "enter", "down", "enter")
-                self.assertEqual(load_plan(plan_path(root)).tiers, {"fast": {"model": "my/x"}})
+                self.assertEqual(load_plan(plan_path(root)).tiers, {**models, "fast": {"model": "my/x"}})
+                self.assertIn("plan-auditor", str(app.screen.query_one("OptionList").get_option_at_index(3).prompt))
+                await pilot.press("end", "enter", "a", "u", "d", "i", "t", "enter", "enter", "enter", "down", "enter")
+                self.assertEqual(load_plan(plan_path(root)).tiers["dirty"], {"model": "audit"})
                 await pilot.press("escape")
                 self.assertFalse((root / ".build_wheel" / "stop.request").exists())
 
@@ -484,6 +501,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
             root = Path(directory)
             make_project(root, **RUNNING)
+            pass_audit(root, "report")
             app = BuildWheelApp(root)
             with mock.patch("build_wheel.tui.launch", return_value=("r1", mock.Mock())) as launch:
                 async with app.run_test(size=(120, 40)) as pilot:
