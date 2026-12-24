@@ -270,7 +270,13 @@ class PlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             findings = check_plan(Plan.from_dict(data), Path(directory))
         self.assertTrue(any(level == "warning" and "alternative runs on openai, like smart" in m for level, m in findings))
-        self.assertTrue(any(level == "error" and "integrator: no model selected" in m for level, m in findings))
+        self.assertTrue(any(level == "error" and "no model selected for integrator" in m for level, m in findings))
+        data["runtime"]["tiers"] = {}  # one finding per model type, not per role
+        with tempfile.TemporaryDirectory() as directory:
+            unset = [m for _, m in check_plan(Plan.from_dict(data), Path(directory)) if m.startswith("no model selected")]
+        named = [name for m in unset for name in m.removeprefix("no model selected for ").partition(";")[0].split(", ")]
+        self.assertEqual(sorted(named), sorted(data["roles"]))
+        self.assertEqual(len(unset), len({role.get("tier") for role in data["roles"].values()}))
 
 
 if __name__ == "__main__":

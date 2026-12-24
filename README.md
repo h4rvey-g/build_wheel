@@ -272,28 +272,43 @@ a plan with no gate after all other work, compartments that can reach run
 metadata or message each other, reviewers that see more than one compartment,
 outputs no task takes, contact edges that may never deliver, paths two roles
 can write, roles that can read `.env`), the acceptance checks, and the brief.
+Errors and warnings come first; the notes to confirm, including the audit's
+coverage, are counted there and listed below the brief.
+
+When something waits for you, a banner above the lists shows it in full with
+the keys that answer it: a blocked task's question, a proposed rerun, or why
+the run failed. If plan errors keep the run from continuing, it says so
+instead of offering `s`. A damaged `state.json` shows as `state unreadable`
+and turns starting off, so the run's progress isn't overwritten. Unreadable
+lines in the activity log are skipped and counted in the Activity title.
 
 Select a task to see its **Result** above the plan. It shows blockers, review
-and gate decisions, and which declared outputs exist, with file sizes or item
-counts for folders. The worker's final report comes before its messages and
+and gate decisions, and whether the declared outputs exist. After a rerun moved
+them aside, it gives the folder they are in now. The worker's final report comes before its messages and
 review history. The runner saves the latest report in
 `.build_wheel/reports/<task>.md`. For older runs the TUI shows an excerpt from
 the activity log instead. While a task waits to rerun, the previous attempt
-is labelled as such. The plan below lists dependencies, inputs and outputs,
-permissions, inbox and prompt.
+is labelled as such. The plan below lists what the task needs and the files it
+takes from each task, its outputs with their sizes (item counts for folders),
+its inbox and its prompt. The inbox has only messages no earlier task of the
+role has read. Paths appear only when the task narrows its role's; the role's
+own are on the **Roles** tab.
 
-**Activity** shows up to 200 events for the selected row, newest first: a task's tool
+**Activity** shows up to 200 rows for the selected row, newest first: a task's tool
 calls, notes, errors, reviews, retries, messages, and the coordinator's
 decisions on it; a role's events and the messages it got; on the `project` row,
-the run's own events and the coordinator's assignments. A tool error alone
-doesn't fail a task. The TUI rings and notifies when a task starts waiting for
+the run's own events and the coordinator's assignments. An agent's tool calls in
+a row fold into one `▸` row with the latest call; `Enter` lists them all. A
+step names its role only when it isn't the task's own, and on the Roles tab it
+names the task. Paths inside the agent's own cell are shortened; the full event
+has them whole. A tool error alone doesn't fail a task. The TUI rings and notifies when a task starts waiting for
 you. Press `l` to focus Activity and ↑/↓ to show an event in full on the right;
 new events keep your place. `Esc` returns to the left side.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
 `a` approve or `n` reject a proposed rerun, `t` answer the selected (or
-first) blocked task, `e` edit the plan, `m` choose models (below). Starting,
-stopping, and deciding take two presses.
+first) blocked task, `e` edit the plan, `m` choose models (below), `?` explain
+the symbols and keys. Starting, stopping, and deciding take two presses.
 
 On the project row, `m` selects the model for a tier. For pi you can filter
 the list or type a model ID, then save it for this plan only or for this plan

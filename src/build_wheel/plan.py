@@ -219,6 +219,7 @@ def _model_findings(plan: Plan) -> list[tuple[str, str]]:
         check_level(f"runtime.tiers.{tier}", plan.default_cli if tier == audit_tier else "pi", entry.get("thinking"))
 
     direct = []
+    unset: dict[str | None, list[str]] = {}  # model type -> its roles left without a model
     for name in plan.roles:
         runtime = plan.runtime_for(name)
         cli, model = runtime["cli"], runtime["model"]
@@ -229,12 +230,15 @@ def _model_findings(plan: Plan) -> list[tuple[str, str]]:
         if cli not in THINKING:
             findings.append(("error", f"{name}: cannot pass a model to unsupported CLI {cli!r}"))
         if not (model or "").strip():
-            key = f"runtime.tiers.{tier}.model or " if tier else ""
-            findings.append(("error", f"{name}: no model selected in the plan; set {key}runtime.overrides.{name}.model or runtime.model"))
+            unset.setdefault(tier, []).append(name)
         if tier and plan.tiers.get(tier, {}).get("model"):
             users[tier].append(name)
         elif model:
             direct.append(f"{name} ({cli}): {model}")
+
+    for tier, names in unset.items():
+        key = f"runtime.tiers.{tier}.model, " if tier else ""
+        findings.append(("error", f"no model selected for {', '.join(names)}; press m in the TUI, or set {key}runtime.overrides.<role>.model or runtime.model"))
 
     summary = "; ".join(
         f"{tier} {plan.tiers.get(tier, {}).get('model') or 'not chosen'}"

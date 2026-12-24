@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import IO, Any
 
 
+FOR_A_PERSON = ("task_blocked", "decision_stopped")  # a person acts on these, so they are kept whole
+
+
 class ActivityLog:
     def __init__(self, path: Path):
         self.path = path
@@ -29,7 +32,7 @@ class ActivityLog:
             "event": event,
             "role": role,
             "task": task,
-            "detail": detail[:500],
+            "detail": detail if event in FOR_A_PERSON else detail[:500],
         }
         if to:
             record["to"] = to

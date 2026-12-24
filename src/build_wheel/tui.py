@@ -5,13 +5,16 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +25,12 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import DescendantBlur, DescendantFocus
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static, Tab, Tabs, Tree
+from textual.widgets.tree import TreeNode
 
 from .activity import RunStore
 from .cli import LaunchError, decide, launch, reply
-from .models import TIERS, Plan, PlanError, Task, ancestors, effective_role, manual_dir, out_dir, report_file, run_order
+from .graph import MessageStore
+from .models import TIERS, Plan, PlanError, Task, ancestors, cell, effective_role, manual_dir, out_dir, report_file, run_order
 from .plan import check_plan, load_models, load_plan, plan_path, set_role_runtime, set_role_tier, set_tier_model
 from .plan_audit import audit_findings
 from .runner import THINKING, pi_models
@@ -74,10 +79,12 @@ LIFECYCLE = {
     "task_superseded", "rerun", "rerun_rejected", "user_reply", "user_attached", "user_detached",
 }
 WAITING_FOR_PERSON = ("task_blocked", "user_attached", "user_detached")
-ATTENTION_EVENTS = {"task_blocked", "task_failed", "decision_failed", "decision_stopped"}
+FAILURES = ("task_failed", "decision_failed", "decision_stopped")
+ATTENTION_EVENTS = {"task_blocked", *FAILURES}
+ACTION_ERRORS = (LaunchError, OSError, ValueError)  # PlanError and bad JSON are ValueErrors
 CONFIRM_SECONDS = 3
 INDENT = "\n" + " " * 13  # continues a detail field under its value column
-ACTIVITY_LINES = 200
+ACTIVITY_LINES = 200  # rows; tool calls in a row fold into one
 
 
 @dataclass
@@ -96,11 +103,13 @@ class TaskView:
 class RunView:
     root: Path
     now: float
-    status: str  # not started | running | runner exited | completed | stopped | failed | blocked
+    status: str  # not started | running | runner exited | completed | stopped | failed | blocked | state unreadable
     plan: Plan | None = None
     error: str = ""
     tasks: list[TaskView] = field(default_factory=list)  # in run order
     events: list[dict[str, Any]] = field(default_factory=list)
+    unreadable: int = 0  # lines of the activity log that aren't events
+    unread: list[dict[str, Any]] = field(default_factory=list)  # messages no task has read yet
     findings: list[tuple[str, str]] = field(default_factory=list)
     started_at: float | None = None
     stop_requested: bool = False
@@ -109,37 +118,98 @@ class RunView:
     asked: dict[str, dict] = field(default_factory=dict)  # task id -> the coordinator session that asked the person about it
 
 
-def _read_json(path: Path, default: Any) -> Any:
+def _read_state(path: Path) -> dict[str, Any] | None:
+    """The saved run state: empty before the first run, None when it's there but damaged."""
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return default  # missing, or caught mid-write by an older runner
+        state = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
 
 
-def load_view(root: Path, now: float | None = None) -> RunView:
-    """Everything the screen shows, derived from the files a run writes. Never writes."""
-    store = RunStore(root)
-    state = _read_json(store.state_path, {})
-    events = []
-    try:
-        lines = store.activity.path.read_text().splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
+def _is_event(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("event"), str)
+        and isinstance(value.get("time"), (int, float))
+        and all(isinstance(value.get(key) or "", str) for key in ("role", "task", "to", "detail"))
+    )
+
+
+class EventLog:
+    """The activity log's events, and how many lines aren't one. Each read parses only what was appended since the last:
+    the log of a long run takes megabytes, and the screen refreshes every second."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._start_over()
+
+    def _start_over(self, inode: int | None = None) -> None:
+        self.events: list[dict[str, Any]] = []
+        self.unreadable, self._offset, self._inode = 0, 0, inode
+
+    def read(self) -> EventLog:
         try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
-            pass  # a line still being appended
-    for event in events:
-        if event.get("event") == "message_sent":
-            legacy = not event.get("to")  # older runs logged "to <role>" without the body
-            event["recipient"] = (event.get("detail") or "").removeprefix("to ") if legacy else event["to"]
-            event["body"] = "" if legacy else event.get("detail", "")
-    status = state.get("status", "draft")
+            with self.path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                if stat.st_ino != self._inode or stat.st_size < self._offset:
+                    self._start_over(stat.st_ino)
+                stream.seek(self._offset)
+                added = stream.read()
+        except OSError:
+            self._start_over()
+            return self
+        whole = added[: added.rfind(b"\n") + 1]  # the last line may still be being written
+        self._offset += len(whole)
+        for line in whole.decode(errors="replace").split("\n"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                event = None
+            if not _is_event(event):
+                self.unreadable += bool(line.strip())
+                continue
+            if event["event"] == "message_sent":
+                legacy = not event.get("to")  # older runs logged "to <role>" without the body
+                event["recipient"] = (event.get("detail") or "").removeprefix("to ") if legacy else event["to"]
+                event["body"] = "" if legacy else event.get("detail", "")
+            self.events.append(event)
+        return self
+
+
+def _file_times(root: Path) -> dict[str, tuple[int, int]]:
+    """Modification time and size of the run's own files, and of the project folder, which changes as .env files come and go."""
+    times = {}
+    for path in (root, *(root / ".build_wheel").glob("*")):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue  # a temporary file, gone again
+        times[path.name] = (stat.st_mtime_ns, stat.st_size)
+    return times
+
+
+def _unread(root: Path) -> list[dict[str, Any]]:
+    try:
+        return [item for item in MessageStore(root).load() if not item.get("read")]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def load_view(root: Path, now: float | None = None, log: EventLog | None = None) -> RunView:
+    """Everything the screen shows, derived from the files a run writes. Never writes. `log` keeps what it read before."""
+    store = RunStore(root)
+    state = _read_state(store.state_path)
+    status = "state unreadable" if state is None else state.get("status", "draft")
+    state = state or {}
+    log = (log or EventLog(store.activity.path)).read()
+    events = log.events
     status = {"draft": "not started", "prepared": "not started"}.get(status, status)
     if status == "running" and not store.runner_alive():
         status = "runner exited"
-    view = RunView(root, now or time.time(), status, events=events, started_at=state.get("started_at"))
+    view = RunView(root, now or time.time(), status, events=events, unreadable=log.unreadable, unread=_unread(root), started_at=state.get("started_at"))
     view.stop_requested = store.stop_requested()
     view.iteration, view.proposal, view.asked = state.get("iteration", 1), state.get("proposal"), state.get("asked", {})
     try:
@@ -195,13 +265,17 @@ def load_view(root: Path, now: float | None = None) -> RunView:
             task_status = "queued"
         starts = [event["time"] for event in mine if event["event"] == "task_started"]
         since = starts[-1] if starts else 0
+        error = next((event.get("detail", "") for event in reversed(mine) if event["time"] >= since and event["event"] in ATTENTION_EVENTS), "")
+        question = view.asked.get(task.id, {}).get("reason", "")
+        if task_status == "blocked" and question.startswith(error):
+            error = question  # older logs cut it at 500 characters
         view.tasks.append(
             TaskView(
                 task,
                 task_status,
                 starts=starts,
                 ended=mine[-1]["time"] if mine and task_status in ("done", "failed", "blocked") else None,
-                error=next((event.get("detail", "") for event in reversed(mine) if event["time"] >= since and event["event"] in ATTENTION_EVENTS), ""),
+                error=error,
                 dynamic=task.id not in static_ids,
                 instance=next((event.get("instance") for event in reversed(mine) if event["event"] == "task_started"), None),
                 reviews=reviews.get(task.id, []),
@@ -250,8 +324,53 @@ def _reader(view: RunView, recipient: str, *, sent_at: float | None = None, afte
     return None
 
 
+def _plan_errors(view: RunView) -> str:
+    count = sum(level == "error" for level, _ in view.findings)
+    return f"{count} plan error{'s' * (count != 1)}" if count else ""
+
+
+def _to_continue(view: RunView) -> str:
+    """The way on for a run that isn't running; plan errors switch `s` off."""
+    if view.plan is None:
+        return "fix the plan to continue"
+    errors = _plan_errors(view)
+    return f"fix {errors} to continue (project row)" if errors else "s to continue"
+
+
+def render_attention(view: RunView, asking: str | None) -> Text:
+    """What waits for a person, in full, with the keys that answer it: a proposed rerun, the question of the task
+    `asking`, which `t` answers, or why the run can't go on by itself. Empty when nothing does."""
+    text = Text()
+
+    def add(headline: str, keys: str, body: str | Text = "") -> None:
+        text.append("\n" if text else "").append(headline, "bold red").append(f" · {keys}" if keys else "", "bold")
+        if body:
+            text.append("\n").append(body)
+
+    if view.status == "state unreadable":
+        add("✗ Can't read .build_wheel/state.json", "starting is off, and progress shown here may be wrong", "Repair or restore the file; a fresh start would lose the run's progress.")
+    if view.proposal:
+        add(f"↺ {view.proposal.get('gate')} proposes going back to {view.proposal.get('from')}", "a approves, n keeps the results", view.proposal.get("reason", ""))
+    waiting = [item for item in view.tasks if item.task.id == asking]
+    for item in waiting:
+        keys = "t to reply"
+        if view.status == "blocked":
+            keys += f", then {_to_continue(view)}" if _plan_errors(view) else ", or s to continue once done"
+        gate = view.proposal["gate"] if view.proposal else None
+        others = [other.task.id for other in view.tasks if other.status == "blocked" and other.task.id not in (asking, gate)]
+        add(f"⊘ {asking} needs you", keys + (f" · also waiting: {', '.join(others)}" if others else ""), item.error)
+    if view.status == "blocked" and not view.proposal and not waiting:
+        add("⊘ No remaining task has its dependencies done", _plan_errors(view) and _to_continue(view))
+    elif view.status == "failed":
+        failure = next((event for event in reversed(view.events) if event["event"] in FAILURES), None)
+        add("✗ The run failed", _to_continue(view), _event_line(view, failure) if failure else "")
+    elif view.status == "runner exited":
+        add("✗ The runner process is gone", _to_continue(view), "See .build_wheel/runner.log for the cause.")
+    return text
+
+
 def render_header(view: RunView) -> Text:
-    """Stable facts on the left, then what needs a person; running tasks go last, so a narrow screen cuts them first."""
+    """Stable facts on the left; running tasks go last, so a narrow screen cuts them first. render_attention has what needs a person."""
     text = Text()
     text.append(f" {view.status.upper()} ", RUN_STYLE.get(view.status, "white on red"))
     text.append(f"  {view.root.name}", "dim")
@@ -264,7 +383,7 @@ def render_header(view: RunView) -> Text:
     if view.status == "not started":
         model = view.plan.default_model or "per-role models"
         text.append(f"  {total} tasks · {len(view.plan.roles)} roles · {view.plan.default_cli} · {model}" + (f" · {view.plan.parallel} at once" if view.plan.parallel else ""))
-    else:
+    elif view.status != "state unreadable":
         filled = round(16 * done / total) if total else 16
         text.append("  " + "█" * filled, "green")
         text.append("░" * (16 - filled), "grey35")
@@ -278,32 +397,18 @@ def render_header(view: RunView) -> Text:
                 active.append(f"   ● {item.task.id} · {_worker(item)} · {_duration(view.now - item.starts[-1])}", "yellow")
             elif item.status == "deciding":
                 active.append(f"   → coordinator assessing {item.task.id}", "magenta")
-            elif item.status == "blocked":
-                text.append(f"   ⊘ {item.task.id} needs: {item.error}", "red")
         finished = next((event for event in reversed(view.events) if event.get("event") == "run_finished"), None)
-        failure = next((event for event in reversed(view.events) if event.get("event") == "task_failed"), {})
-        waiting_on_people = any(item.status == "blocked" for item in view.tasks)
         reason = {
             "running": ("stopping after the running tasks" if view.stop_requested else "", "bold dark_orange"),
             "completed": (f"finished in {_duration(finished['time'] - view.started_at)}" if finished and view.started_at else "", "green"),
-            "failed": (f"{failure.get('task', '')}: {failure.get('detail', '')}", "red"),
-            "blocked": (
-                "a approves going back, n keeps the results"
-                if view.proposal
-                else "t to reply, or s to continue once done"
-                if waiting_on_people
-                else "no remaining task has its dependencies done",
-                "red",
-            ),
-            "stopped": ("stopped on request · s to continue", "dark_orange"),
-            "runner exited": ("the runner process is gone (see .build_wheel/runner.log) · s to continue", "bold red"),
+            "stopped": (f"stopped on request · {_to_continue(view)}", "dark_orange"),
         }.get(view.status, ("", ""))
         if reason[0]:
             text.append(f"   {reason[0]}", reason[1])
-    errors = sum(level == "error" for level, _ in view.findings)
     warnings = sum(level == "warning" for level, _ in view.findings)
-    if errors:
-        text.append(f"   ✗ {errors} plan error{'s' * (errors != 1)}", "red")
+    if errors := _plan_errors(view):
+        if view.status not in ("stopped", "failed", "runner exited"):  # those say it where they say how to continue
+            text.append(f"   ✗ {errors}", "red")
     elif warnings and view.status == "not started":
         text.append(f"   ⚠ {warnings} plan warning{'s' * (warnings != 1)}", "yellow")
     return text.append_text(active)
@@ -323,7 +428,8 @@ def _project_mark(view: RunView) -> Text:
     return Text("⚠", "yellow") if "warning" in levels else Text("◆", "cyan")
 
 
-TASK_COLUMNS = ("mark", "number", "task", "time", "role")  # role goes last: the column a narrow list loses
+# column key -> header; role goes last: the column a narrow list loses
+TASK_COLUMNS = {"mark": "", "number": "#", "task": "Task", "time": "↻ ✎ Time", "role": "Role"}
 
 
 def task_rows(view: RunView, selected: str | None = None) -> list[tuple[str, tuple[Text, ...]]]:
@@ -353,7 +459,7 @@ def task_rows(view: RunView, selected: str | None = None) -> list[tuple[str, tup
 
 
 ROLE_KEY = "role:"  # row keys of the roles page, apart from task ids
-ROLE_COLUMNS = ("mark", "role", "working", "tasks")
+ROLE_COLUMNS = {"mark": "", "role": "Role", "working": "Working", "tasks": "Done"}
 
 
 def role_rows(view: RunView) -> list[tuple[str, tuple[Text, ...]]]:
@@ -368,7 +474,7 @@ def role_rows(view: RunView) -> list[tuple[str, tuple[Text, ...]]]:
         rows.append(
             (
                 ROLE_KEY + name,
-                (Text(symbol, color), Text(name), Text(f"{working}/{role.instances}", justify="right"), Text(f"{done}/{len(mine)} tasks", "dim")),
+                (Text(symbol, color), Text(name), Text(f"{working}/{role.instances}" if working else "", justify="right"), Text(f"{done}/{len(mine)}", "dim")),
             )
         )
     return rows
@@ -429,18 +535,25 @@ def render_project(view: RunView) -> Text:
             text.append(f"{view.error}\n\nPress e to edit .build_wheel/plan.json.")
         return text
     text.append("Plan check\n", "bold")
-    for level, message in view.findings:
-        symbol, color = {"error": ("✗ ", "red"), "warning": ("⚠ ", "yellow")}.get(level, ("· ", "cyan"))
-        text.append(symbol, color)
-        text.append(message + "\n")
-    if not any(level in ("error", "warning") for level, _ in view.findings):
+    found = {level: [message for each, message in view.findings if each == level] for level in ("error", "warning", "note")}
+    for level, symbol, color in (("error", "✗ ", "red"), ("warning", "⚠ ", "yellow")):
+        for message in found[level]:
+            text.append(symbol, color).append(message + "\n")
+    if not found["error"] and not found["warning"]:
         text.append("✓ no problems found\n", "green")
+    notes = found["note"]
+    if notes:
+        text.append(f"· {len(notes)} note{'s' * (len(notes) != 1)} to confirm, below the brief\n", "cyan")
     text.append(f"\nAcceptance ({len(view.plan.acceptance)})\n", "bold")
     for number, check in enumerate(view.plan.acceptance, 1):
         text.append(f"{number:>2}. ", "dim")
         text.append(check + "\n")
     text.append("\nBrief\n", "bold")
     text.append(view.plan.brief)
+    if notes:
+        text.append(f"\n\nNotes ({len(notes)})\n", "bold")
+        for message in notes:
+            text.append("· ", "cyan").append(message + "\n")
     return text
 
 
@@ -471,30 +584,41 @@ def render_task(view: RunView, task_id: str) -> Text:
     if item.dynamic:
         text.append("  added by the coordinator", "cyan")
     text.append(f"\n{_worker(item)} · {_runtime_line(view, item.task.role)}", "dim")
-    text.append_text(_result(view, item))
+    outputs = _outputs(view, item) if item.starts else None
+    text.append_text(_result(view, item, outputs))
     text.append("\n\nPlan", "bold")
     statuses = {other.task.id: other.status for other in view.tasks}
+    waits, takes = Text(), []  # tasks it only waits for share a line; each one it takes files from has its own
+    for source in dict.fromkeys((*item.task.depends_on, *item.task.inputs)):
+        source_symbol, source_color = TASK_STYLE[statuses.get(source, "queued")]
+        if names := item.task.inputs.get(source):
+            takes.append(Text().append(f"{source_symbol} {source}", source_color).append(f": {', '.join(names)}"))
+        else:
+            waits.append(f"{source_symbol} {source}  ", source_color)
     text.append("\nneeds        ")
-    for dependency in item.task.depends_on:
-        dependency_symbol, dependency_color = TASK_STYLE[statuses.get(dependency, "queued")]
-        text.append(f"{dependency_symbol} {dependency}  ", dependency_color)
-    if not item.task.depends_on:
-        text.append("nothing, can run first", "dim")
-    if item.task.inputs:
-        text.append("\ntakes        " + INDENT.join(f"{name} from {source}" for source, names in item.task.inputs.items() for name in names))
+    text.append_text(Text(INDENT).join([waits, *takes] if waits else takes) if waits or takes else Text("nothing, can run first", "dim"))
     if item.status == "blocked" and not (view.proposal and view.proposal["gate"] == task_id):
         text.append(f"\nmanual files {manual_dir(item.task.role, task_id)}/")
     if item.task.outputs:
-        text.append("\ndelivers     " + INDENT.join(f"{name}: {spec}" for name, spec in item.task.outputs.items()))
+        text.append("\ndelivers     ")
+        for number, (name, spec) in enumerate(item.task.outputs.items()):
+            text.append(INDENT if number else "")
+            if outputs:
+                output_symbol, output_color, about = outputs.found[name]
+                text.append(f"{output_symbol} ", output_color).append(f"{name}  ").append(about, "dim" if output_symbol == "✓" else output_color)
+            else:
+                text.append(name)
+            text.append(f": {spec}")
     if item.task.review:
         text.append(f"\nreviewed by  {item.task.review.by}, until it passes", "magenta")
     if item.task.gate:
         approval = "a person approves" if item.task.gate.approve == "human" else "applied at once"
         text.append(f"\nsends back   to {', '.join(item.task.gate.may_rerun_from)} ({approval})", "magenta")
-    writes = role.permissions.write
-    reads = [path for path in role.permissions.read if path not in writes]
-    text.append("\ncan write    " + (", ".join(writes) or "nothing (read-only)"))
-    text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
+    if item.task.write:  # otherwise the same for every task of the role, which the Roles tab shows
+        writes = role.permissions.write
+        reads = [path for path in role.permissions.read if path not in writes]
+        text.append("\ncan write    " + ", ".join(writes))
+        text.append("\ncan read     " + (", ".join(reads) or "only what it writes"))
     text.append("\ncan message  ")
     for number, recipient in enumerate(role.permissions.contact):
         where = _reader(view, recipient, after=item.task.id)
@@ -503,19 +627,75 @@ def render_task(view: RunView, task_id: str) -> Text:
         text.append(f" (read at {where})" if where else " (no later task sure to read it)", "dim" if where else "grey42")
     if not role.permissions.contact:
         text.append("nobody", "dim")
-    inbox = [
-        event
-        for event in view.events
-        if event.get("recipient") == item.task.role
-        and (item.status in WAITING or not item.starts or event["time"] <= item.starts[-1])
-    ]
-    text.append(f"\ninbox        {len(inbox)} message{'s' * (len(inbox) != 1)}")
-    for event in inbox:
-        text.append(f"\n  {event.get('role')}: ", "blue")
-        text.append(event.get("body", ""))
+    inbox = _inbox(view, item)
+    text.append(f"\ninbox        {len(inbox)} new message{'s' * (len(inbox) != 1)}")
+    for sender, body in inbox:
+        text.append(f"\n  {sender}: ", "blue").append(body)
     text.append("\n\nPrompt\n", "bold")
     text.append(item.task.prompt)
     return text
+
+
+def _inbox(view: RunView, item: TaskView) -> list[tuple[str, str]]:
+    """(sender, body) of the messages its next run will be the first to read, or its latest run was."""
+    role = item.task.role
+    if item.status in WAITING or not item.starts:
+        return [(message.get("sender", ""), message.get("body", "")) for message in view.unread if message.get("recipient") == role]
+    start, started, read = item.starts[-1], {}, 0.0  # read: when the role's last finished run started, and read all before it
+    for event in view.events:
+        if event["time"] >= start:
+            break
+        if event.get("role") == role and event["event"] == "task_started":
+            started[event.get("task")] = event["time"]
+        elif event.get("role") == role and event["event"] in ("task_completed", "task_blocked"):
+            read = max(read, started.get(event.get("task"), 0))
+    return [(event.get("role") or "", event["body"]) for event in view.events if event.get("recipient") == role and read < event["time"] <= start]
+
+
+@dataclass
+class Outputs:
+    folder: str
+    aside: bool  # a rerun moved the folder there
+    found: dict[str, tuple[str, str, str]]  # name -> symbol, color, and its size or what's wrong
+
+
+def _outputs(view: RunView, item: TaskView) -> Outputs:
+    """What the latest attempt left of the declared outputs."""
+    folder = out_dir(item.task.role, item.task.id)
+    aside = False
+    if item.status in WAITING and not (view.root / folder).exists():
+        kept = {path.name.rpartition("-")[2]: path.name for path in (view.root / folder).parent.glob(f"{item.task.id}.before-iteration-*")}
+        if latest := max((number for number in kept if number.isdigit()), key=int, default=None):
+            folder, aside = folder.removesuffix(item.task.id) + kept[latest], True
+    found = {}
+    for name in item.task.outputs:
+        try:
+            found[name] = ("✓", "green", _size(view.root / folder / name))
+        except FileNotFoundError:
+            found[name] = ("✗", "red" if item.status == "done" else "grey50", "missing")
+        except OSError:
+            found[name] = ("?", "yellow", "unreadable")
+    return Outputs(folder, aside, found)
+
+
+MARKDOWN = re.compile(r"\*\*(?P<bold>.+?)\*\*|`(?P<code>[^`\n]+)`|\[(?P<label>[^\]\n]+)\]\((?P<target>[^)\n]+)\)|^#{1,6} (?P<heading>.+)$", re.M)
+
+
+def _markdown(source: str) -> Text:
+    """The Markdown agents write in reports: bold, code, links and headings. Lists and tables read well as written."""
+    text, end = Text(), 0
+    for match in MARKDOWN.finditer(source):
+        text.append(source[end : match.start()])
+        end = match.end()
+        if strong := match["bold"] or match["heading"]:
+            inner = _markdown(strong)
+            inner.stylize("bold")
+            text.append_text(inner)
+        elif match["code"]:
+            text.append(match["code"], "cyan")
+        else:
+            text.append(match["label"], "underline").append(f" ({match['target']})", "dim")
+    return text.append(source[end:])
 
 
 def _size(path: Path) -> str:
@@ -531,11 +711,11 @@ def _size(path: Path) -> str:
     return f"{size:.1f} GB"
 
 
-def _result(view: RunView, item: TaskView) -> Text:
+def _result(view: RunView, item: TaskView, outputs: Outputs | None) -> Text:
     """Show the latest attempt, even while waiting for a rerun, until its new attempt starts."""
     task = item.task
     text = Text().append("\n\nResult", "bold")
-    if not item.starts:
+    if outputs is None:
         return text.append("  not run yet", "dim")
     since = item.starts[-1]
     events = [event for event in view.events if event.get("task") == task.id and event["time"] >= since]
@@ -562,20 +742,19 @@ def _result(view: RunView, item: TaskView) -> Text:
         verdict = rest.partition(":")[0]
         outcome = "passed it" if verdict == "pass" else "asked for changes"
         text.append(f"\nreview       {task.review.by} {outcome} in {number}", "green" if verdict == "pass" else "magenta")
-    if task.outputs:
-        out = out_dir(task.role, task.id)
+    if task.outputs:  # the plan below lists each one
+        total = len(task.outputs)
+        problems = [(name, *state) for name, state in outputs.found.items() if state[0] != "✓"]
         text.append("\ndelivered    ")
-        for number, name in enumerate(task.outputs):
-            text.append(INDENT if number else "")
-            try:
-                size = _size(view.root / out / name)
-            except FileNotFoundError:
-                text.append(f"✗ {name}  missing", "red" if item.status == "done" else "grey50")
-            except OSError:
-                text.append(f"? {name}  unreadable", "yellow")
-            else:
-                text.append("✓ ", "green").append(f"{name}  ").append(size, "dim")
-        text.append(f"{INDENT}in {out}/", "dim")
+        if not problems:
+            text.append(f"✓ all {total} outputs" if total > 1 else f"✓ {next(iter(task.outputs))}", "green")
+        elif item.status == "running":
+            text.append(f"{total - len(problems)} of {total} outputs so far")
+        else:
+            text.append(f"{total - len(problems)} of {total} outputs")
+            for name, symbol, color, about in problems:
+                text.append(f" · {symbol} {name} {about}", color)
+        text.append(f"{INDENT}{'set aside for a rerun ' * outputs.aside}in {outputs.folder}/", "dim")
 
     report = view.root / report_file(task.id)
     body = ""
@@ -586,12 +765,12 @@ def _result(view: RunView, item: TaskView) -> Text:
     except OSError:
         text.append("\nReport unavailable", "yellow")
     if body:
-        text.append("\n\nReport\n", "bold").append(body)
+        text.append("\n\nReport\n", "bold").append_text(_markdown(body))
     else:  # In progress, or a run from before reports were kept.
         notes = (event.get("detail", "") for event in reversed(events) if event.get("event") == "agent_text" and event.get("role") == task.role)
         note = next(notes, "")
         if note and not note.lstrip().startswith("BUILD_WHEEL_"):
-            text.append("\n\nLast note · excerpt\n", "bold").append(note)
+            text.append("\n\nLast note · excerpt\n", "bold").append_text(_markdown(note))
     sent = (event for event in reversed(events) if event.get("event") == "message_sent")
     for number, event in enumerate(sent):
         text.append("\n\nsent         " if not number else INDENT)
@@ -628,6 +807,56 @@ def _event_line(view: RunView, event: dict) -> Text:
     return _stamped(event, symbol, color, Text(template.format(**fields), color if color in ("red", "yellow") else ""))
 
 
+def _day(event: dict) -> str:
+    return f"{date.fromtimestamp(event['time']):%a %d %b}"
+
+
+def _activity_line(view: RunView, selected: str, event: dict, calls: int = 1) -> Text:
+    """_event_line without what the selection already says: an agent's step names its role only when it isn't the
+    selected task's own, and on a role it names the task. `calls` folded into the row are led by the latest, `event`."""
+    kind, role, task = event["event"], event.get("role") or "", event.get("task") or ""
+    if not kind.startswith("agent_"):
+        return _event_line(view, event)
+    own = any(item.task.id == task == selected and item.task.role == role for item in view.tasks)
+    who = task if selected.startswith(ROLE_KEY) else "" if own else role
+    detail = (event.get("detail") or "").replace(f"{view.root}/", "")
+    if role:
+        detail = detail.replace(f"{cell(role)}/", "")
+    symbol, color, _ = EVENTS.get(kind, ("·", "", ""))
+    line = Text(f"{who} · " if who else "", color if color == "yellow" else "")
+    line.append(f"{calls} calls, last: " if calls > 1 else "", "bold")
+    line.append_text(_markdown(detail)) if kind == "agent_text" else line.append(detail)
+    return _stamped(event, FOLDED if calls > 1 else symbol, color, line)
+
+
+def render_calls(view: RunView, calls: tuple[int, ...]) -> Text:
+    """The detail of a folded row; `calls` are newest first."""
+    events = [view.events[index] for index in calls]
+    text = Text().append(f"{len(events)} tool calls", "bold").append(f" by {events[0].get('role')} on {events[0].get('task')}")
+    text.append("\n" + " to ".join(time.strftime("%H:%M:%S", time.localtime(event["time"])) for event in (events[-1], events[0])), "dim")
+    tools = Counter((event.get("detail") or "?").split(maxsplit=1)[0] for event in events)
+    text.append("\n\n" + " · ".join(f"{name} {count}" for name, count in tools.most_common()))
+    text.append("\n\nLatest\n", "bold").append(events[0].get("detail") or "")
+    return text.append("\n\nEnter lists them all.", "dim")
+
+
+def activity_rows(view: RunView, selected: str) -> list[list[int]]:
+    """activity_events, with an agent's consecutive tool calls of one day folded into one row; the newest ACTIVITY_LINES rows."""
+    rows: list[list[int]] = []
+    last = None
+    for index in activity_events(view, selected):
+        event = view.events[index]
+        run = (event.get("role"), event.get("task"), date.fromtimestamp(event["time"])) if event["event"] == "agent_tool" else None
+        if run and run == last:
+            rows[-1].append(index)
+        elif len(rows) == ACTIVITY_LINES:
+            break
+        else:
+            rows.append([index])
+        last = run
+    return rows
+
+
 def activity_events(view: RunView, selected: str) -> list[int]:
     """Indices of the events about the selection, newest first: a task's own, including the coordinator's decisions on
     it; a role's, with the messages it got; on the project row, the run's own and the coordinator's assignments."""
@@ -646,18 +875,26 @@ def activity_events(view: RunView, selected: str) -> list[int]:
             keep = task == selected if selected in tasks else task not in tasks
         if keep:
             found.append(index)
-            if len(found) == ACTIVITY_LINES:
-                break
     return found
 
 
-class ActivityTree(Tree[int | None]):
-    """The selection's events, newest first, one line each; the detail pane shows the full highlighted event."""
+FOLDED, UNFOLDED = "▸", "▾"
+
+
+class ActivityTree(Tree[int | tuple[int, ...] | None]):
+    """The selection's events, newest first, one line each; the detail pane shows the full highlighted event.
+
+    A node holds its event's index, the indices of the tool calls folded into it, or None for a line between days."""
+
+    ICON_NODE = ICON_NODE_EXPANDED = ""  # the label has the mark, so folded and single rows line up
 
     def render_label(self, node, base_style, style) -> Text:
         # A cursor nobody is using would grey out the top row, which is the one that most needs its colour.
         label = super().render_label(node, base_style, style if self.has_focus else Style())
-        label.truncate(max(1, self.size.width - 2), overflow="ellipsis")
+        if node.allow_expand and node.is_expanded:
+            label.plain = label.plain.replace(FOLDED, UNFOLDED, 1)
+        indent = 0 if node.parent in (None, self.root) else self.guide_depth
+        label.truncate(max(1, self.size.width - 2 - indent), overflow="ellipsis")
         return label
 
 
@@ -857,6 +1094,42 @@ class TiersScreen(ModalScreen[None]):
         self._fill()
 
 
+class HelpScreen(ModalScreen[None]):
+    """What the symbols and keys mean."""
+
+    DEFAULT_CSS = """
+    HelpScreen { align: center middle; }
+    #help { width: 76; height: auto; max-height: 90%; padding: 0 1; border: round $accent; border-title-style: bold; background: $surface; }
+    """
+    BINDINGS = (("escape,question_mark", "dismiss", "Close"),)
+
+    def compose(self) -> ComposeResult:
+        text = Text("Tasks\n", "bold")
+        meanings = {"deciding": "the coordinator decides how it goes on", "blocked": "waits for you", "queued": "still to run, or to run again"}
+        for status, (symbol, color) in TASK_STYLE.items():
+            text.append(f"  {symbol}  ", color).append(status + (f": {meanings[status]}" if status in meanings else "") + "\n", "not bold")
+        for symbol, meaning in (
+            ("↻2", "it ran again twice"),
+            ("✎1", "one review round in its latest run"),
+            ("↑ ↓", "the selected task needs it · it needs the selected task"),
+        ):
+            text.append(f"  {symbol:<5}", "not bold magenta").append(meaning + "\n", "not bold")
+        text.append("\nActivity\n")
+        text.append(f"  {FOLDED}    ", "not bold cyan").append("tool calls in a row; Enter lists them\n", "not bold")
+        text.append("  › · ! ✉  ", "not bold cyan").append("tool call · note · error · message\n", "not bold")
+        text.append("\nKeys (the footer shows those that work now)\n")
+        keys: dict[str, list[str]] = {}
+        for key, _, does in BuildWheelApp.BINDINGS:
+            keys.setdefault({"escape": "Esc", "question_mark": "?"}.get(key, key), []).append(does)
+        for key, does in {"↑↓": ["Move"], "Tab": ["Next pane"], **keys}.items():
+            text.append(f"  {key:<5}", "not bold cyan").append(" / ".join(does) + "\n", "not bold")
+        yield VerticalScroll(Static(text), id="help")
+
+    def on_mount(self) -> None:
+        box = self.query_one("#help")
+        box.border_title, box.border_subtitle = "Help", "↑↓ scroll · Esc closes"
+
+
 class ReplyScreen(ModalScreen[str | None]):
     """A person's answer to a blocked task. Enter sends it, and an empty one just retries; Esc cancels."""
 
@@ -894,12 +1167,15 @@ class BuildWheelApp(App[None]):
     TITLE = "build_wheel"
     CSS = """
     #status { height: 1; padding: 0 1; background: $panel; text-wrap: nowrap; text-overflow: ellipsis; }
+    #attention { height: auto; max-height: 25%; padding: 0 1; border-left: thick $error; background: $surface; }
     #main { height: 1fr; }
     #sidebar { width: auto; max-width: 50%; }
     #tasks { width: auto; max-width: 100%; height: 1fr; }
     #detail { width: 1fr; padding: 0 1; }
     #activity { height: auto; max-height: 10; padding: 0 1; }
+    #activity.short { max-height: 5; }
     #activity:focus { max-height: 50%; border: round $accent; }
+    #activity.short:focus { max-height: 30%; }
     #tasks, #detail, #activity {
         border: round $primary-darken-1;
         border-title-color: $accent;
@@ -919,6 +1195,7 @@ class BuildWheelApp(App[None]):
         ("m", "runtime", "Model"),
         ("l", "activity", "Activity"),
         ("escape", "back", "Back to list"),
+        ("question_mark", "help", "Help"),
         ("q", "leave", "Quit"),
         ("q", "leave_running", "Quit (run keeps going)"),
     ]
@@ -926,7 +1203,8 @@ class BuildWheelApp(App[None]):
     def __init__(self, root: Path):
         super().__init__()
         self.root = root
-        self.view = load_view(root)
+        self.event_log = EventLog(RunStore(root).activity.path)
+        self.view = load_view(root, log=self.event_log)
         self.selected = initial_selection(self.view)
         running = _running(self.view)
         self.follow = running is not None and self.selected == running.task.id
@@ -934,15 +1212,20 @@ class BuildWheelApp(App[None]):
         self._armed: tuple[str, float] | None = None
         self._row_keys: list[str] = []
         self._columns: list = []
-        self._activity: tuple[str, list[int]] | None = None  # what the activity pane shows: the selection and its events
+        self._activity: tuple[str, list[list[int]]] | None = None  # what the activity pane shows: the selection and its rows
+        self._activity_basis: tuple | None = None  # what those rows were made from
+        self._shown: dict[str, Text] = {}
+        self._keys: list[bool | None] = []
+        self._files: dict[str, tuple[int, int]] = {}
         self._blocked = self._blocked_ids()  # already blocked when the screen opened: shown, not announced
 
     def compose(self) -> ComposeResult:
         yield Static(id="status")
+        yield VerticalScroll(Static(id="attention-body"), id="attention", can_focus=False)
         with Horizontal(id="main"):
             with Vertical(id="sidebar"):
                 yield Tabs(Tab("Tasks", id="tasks-tab"), Tab("Roles", id="roles-tab"))
-                yield DataTable(id="tasks", cursor_type="row", show_header=False)
+                yield DataTable(id="tasks", cursor_type="row")
             yield VerticalScroll(Static(id="detail-body"), id="detail")
         yield ActivityTree("activity", id="activity")
         yield Footer(show_command_palette=False)
@@ -952,25 +1235,47 @@ class BuildWheelApp(App[None]):
         activity.show_root = False
         self.refresh_view()
         self.query_one(DataTable).focus()
-        self.set_interval(1.0, self.refresh_view)
+        self.set_interval(1.0, self._tick)
+
+    def _tick(self) -> None:
+        """Refresh each second while the run goes on, for its clocks; otherwise once a file the screen is drawn from changed."""
+        if not self.is_mounted or isinstance(self.screen, ModalScreen):
+            return  # see refresh_view; the change is still new once the dialog closes
+        files = _file_times(self.root)
+        if files != self._files or self.view.status == "running":
+            self._files = files
+            self.refresh_view()
 
     def refresh_view(self) -> None:
         if isinstance(self.screen, ModalScreen):
             return  # queries reach only the dialog; the screen catches up once it closes
-        self.view = load_view(self.root)
+        self.view = load_view(self.root, log=self.event_log)
         self.query_one("#roles-tab").disabled = self.view.plan is None
         running = _running(self.view)
         if self.follow and running:
             self.selected = running.task.id
         self._fill_table()
-        self.query_one("#status", Static).update(render_header(self.view))
+        self._show("#status", render_header(self.view))
         self._render_selection()
-        self.refresh_bindings()
+        self._refresh_keys()
         blocked = self._blocked_ids()
         for task in sorted(blocked - self._blocked):
             self.notify(f"{task} needs you · t to reply", severity="warning", timeout=10)
             self.bell()
         self._blocked = blocked
+
+    def _refresh_keys(self) -> None:
+        """Rebuild the footer when the keys that work have changed; Textual doesn't compare."""
+        keys = [self.check_action(action, ()) for _, action, _ in self.BINDINGS]
+        if keys != self._keys:
+            self._keys = keys
+            self.refresh_bindings()
+
+    def _show(self, selector: str, text: Text) -> None:
+        """Update a text only when it changed: every update lays the screen out again, and the screen refreshes each second."""
+        if self._shown.get(selector) != text:
+            self._shown[selector] = text
+            self.query_one(selector, Static).update(text)
 
     def _fill_table(self) -> None:
         """The run order or the roles; the run order marks what the selected task waits for and what waits for it."""
@@ -981,15 +1286,20 @@ class BuildWheelApp(App[None]):
         names = ROLE_COLUMNS if self.roles_page else TASK_COLUMNS
         if keys != self._row_keys or len(names) != len(self._columns):
             table.clear(columns=True)
-            widths = {"mark": 1, "number": len(str(len(self.view.tasks))) + 1, "time": 11}
-            self._columns = [table.add_column(name, key=name, width=widths.get(name)) for name in names]
+            widths = {"mark": 1, "number": len(str(len(self.view.tasks))) + 1, "time": 12}
+            self._columns = [
+                table.add_column(Text(label, justify="right" if name in ("number", "time") else "left"), key=name, width=widths.get(name))
+                for name, label in names.items()
+            ]
             for key, cells in rows:
                 table.add_row(*cells, key=key)
             self._row_keys = keys
         else:
             for key, cells in rows:
-                for column, cell in zip(self._columns, cells, strict=True):
-                    table.update_cell(key, column, cell)
+                for column, new in zip(self._columns, cells, strict=True):
+                    old = table.get_cell(key, column)
+                    if (old, old.style) != (new, new.style):  # Text compares without its base style
+                        table.update_cell(key, column, new)
         if self.selected not in keys:
             self.selected = "project"
         if table.cursor_row != keys.index(self.selected):
@@ -997,6 +1307,8 @@ class BuildWheelApp(App[None]):
 
     def _blocked_ids(self) -> set[str]:
         """Tasks waiting for a person's reply; a proposed rerun waits for approve or reject instead."""
+        if self.view.status == "state unreadable":
+            return set()  # a reply is checked against the state
         gate = self.view.proposal["gate"] if self.view.proposal else None
         return {item.task.id for item in self.view.tasks if item.status == "blocked" and item.task.id != gate}
 
@@ -1008,28 +1320,34 @@ class BuildWheelApp(App[None]):
     def _render_selection(self) -> None:
         if self._activity and self._activity[0] != self.selected:
             self.query_one("#detail").scroll_home(animate=False)
+        attention = render_attention(self.view, self._reply_target())
+        self.query_one("#attention").display = bool(attention)
+        self._show("#attention-body", attention)
+        self.query_one(ActivityTree).set_class(bool(attention), "short")  # so both fit a small terminal
         self._render_activity()
         self._render_detail()
 
-    def _highlighted_event(self) -> dict | None:
+    def _highlighted(self) -> tuple[int, ...]:
+        """The highlighted event, or the tool calls folded into the row, newest first."""
         tree = self.query_one(ActivityTree)
-        index = tree.cursor_node.data if tree.has_focus and tree.cursor_node else None
-        return self.view.events[index] if isinstance(index, int) and index < len(self.view.events) else None
+        data = tree.cursor_node.data if tree.has_focus and tree.cursor_node else None
+        indices = () if data is None else data if isinstance(data, tuple) else (data,)
+        return indices if all(index < len(self.view.events) for index in indices) else ()
 
     def _selected_role(self) -> str | None:
         if isinstance(self.focused, ActivityTree):
-            event = self._highlighted_event()
-            return event.get("role") if event else None
+            highlighted = self._highlighted()
+            return self.view.events[highlighted[0]].get("role") if highlighted else None
         if self.selected.startswith(ROLE_KEY):
             return self.selected.removeprefix(ROLE_KEY)
         return next((item.task.role for item in self.view.tasks if item.task.id == self.selected), None)
 
     def _render_detail(self) -> None:
         detail = self.query_one("#detail")
-        event = self._highlighted_event()
-        if event is not None:
-            detail.border_title = "Event"
-            body = _event_line(self.view, event)
+        if highlighted := self._highlighted():
+            event = self.view.events[highlighted[0]]
+            detail.border_title = f"Event · {_day(event)}"
+            body = render_calls(self.view, highlighted) if len(highlighted) > 1 else _event_line(self.view, event)
         elif self.selected.startswith(ROLE_KEY) and self.view.plan:
             detail.border_title = "Role"
             body = render_role(self.view, self.selected.removeprefix(ROLE_KEY))
@@ -1039,44 +1357,83 @@ class BuildWheelApp(App[None]):
         else:
             detail.border_title = "Project"
             body = render_project(self.view)
-        self.query_one("#detail-body", Static).update(body)
+        self._show("#detail-body", body)
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
         if event.control.has_focus:
             self.query_one("#detail").scroll_home(animate=False)
             self._render_detail()
-            self.refresh_bindings()
+            self._refresh_keys()
 
     def on_descendant_focus(self, event: DescendantFocus) -> None:
         if isinstance(event.widget, ActivityTree):
             self.query_one("#detail").scroll_home(animate=False)
             self._render_detail()
-            self.refresh_bindings()
+            self._refresh_keys()
 
     def on_descendant_blur(self, event: DescendantBlur) -> None:
         if isinstance(event.widget, ActivityTree) and self.is_mounted:
             self._render_detail()
-            self.refresh_bindings()
+            self._refresh_keys()
 
     def _render_activity(self) -> None:
         """The events of what's selected on the left. Keep the user's place while reading; otherwise show the newest."""
-        tree = self.query_one(ActivityTree)
-        indices = activity_events(self.view, self.selected)
-        name = self.selected.removeprefix(ROLE_KEY) if self.selected != "project" else "run"
-        count = len(indices)
-        summary = f"latest {count}" if count == ACTIVITY_LINES else f"{count} event{'s' * (count != 1)}"
-        tree.border_title = f"Activity · {name} · {summary}"
-        if (self.selected, indices) == self._activity:
+        view, events = self.view, self.view.events
+        basis = (self.selected, len(events), view.unreadable, view.status, len(view.tasks))
+        if basis == self._activity_basis:
             return
-        self._activity = (self.selected, indices)
+        self._activity_basis = basis
+        tree = self.query_one(ActivityTree)
+        rows = activity_rows(view, self.selected)
+        name = self.selected.removeprefix(ROLE_KEY) if self.selected != "project" else "run"
+        count = sum(map(len, rows))
+        summary = f"latest {count} events" if len(rows) == ACTIVITY_LINES else f"{count} event{'s' * (count != 1)}"
+        if rows and date.fromtimestamp(events[rows[0][0]]["time"]) != date.today():
+            summary += f" · newest {_day(events[rows[0][0]])}"
+        if bad := view.unreadable:
+            summary += f" · {bad} unreadable line{'s' * (bad != 1)} in the log"
+        tree.border_title = f"Activity · {name} · {summary}"
+        if (self.selected, rows) == self._activity:
+            return
+        same = self._activity is not None and self._activity[0] == self.selected
+        self._activity = (self.selected, rows)
+        # New calls join a folded row at its newest end, so its oldest call identifies it.
+        unfolded = {node.data[-1] for node in tree.root.children if isinstance(node.data, tuple) and node.is_expanded} if same else set()
         cursor = tree.cursor_node.data if tree.has_focus and tree.cursor_node else None
+        place = None
         tree.move_cursor(None)
         tree.clear()
-        nodes = {index: tree.root.add_leaf(_event_line(self.view, self.view.events[index]), index) for index in indices}
-        if not nodes:
-            hint = "Nothing yet. Press s to start the run." if self.view.status == "not started" else "Nothing here yet."
-            nodes[None] = tree.root.add_leaf(Text(hint, "dim"), None)
-        tree.call_after_refresh(tree.move_cursor, nodes.get(cursor, tree.root.children[0]))
+        day = None
+        for row in rows:
+            newest = events[row[0]]
+            if day not in (None, _day(newest)):
+                tree.root.add_leaf(Text(f"── {_day(newest)} ──", "dim"), None)
+            day = _day(newest)
+            label = _activity_line(view, self.selected, newest, len(row))
+            if len(row) == 1:
+                node = tree.root.add_leaf(label, row[0])
+                place = node if cursor == row[0] else place
+                continue
+            node = tree.root.add(label, tuple(row))
+            if isinstance(cursor, tuple) and cursor[-1] == row[-1]:
+                place = node
+            if row[-1] in unfolded or cursor in row:  # also when the call being read has just been folded in
+                self._list_calls(node)
+                node.expand()
+                place = next((child for child in node.children if child.data == cursor), place)
+        if not rows:
+            hint = "Nothing yet. Press s to start the run." if view.status == "not started" else "Nothing here yet."
+            tree.root.add_leaf(Text(hint, "dim"), None)
+        tree.call_after_refresh(tree.move_cursor, place or tree.root.children[0])
+
+    def _list_calls(self, node: TreeNode) -> None:
+        """Fill a folded row when it first opens; a task can have thousands of calls nobody looks at."""
+        if isinstance(node.data, tuple) and not node.children:
+            for index in node.data:
+                node.add_leaf(_activity_line(self.view, self.selected, self.view.events[index]), index)
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded) -> None:
+        self._list_calls(event.node)
 
     def action_activity(self) -> None:
         self.query_one(ActivityTree).focus()
@@ -1096,7 +1453,7 @@ class BuildWheelApp(App[None]):
         self.follow = running is not None and self.selected == running.task.id
         self._fill_table()  # the marks around the selected task
         self._render_selection()
-        self.refresh_bindings()
+        self._refresh_keys()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Textual 8: True shows the key, None greys it out, False hides it."""
@@ -1136,7 +1493,7 @@ class BuildWheelApp(App[None]):
     def _launch(self) -> None:
         try:
             run_id, _ = launch(self.root)
-        except (PlanError, LaunchError) as exc:
+        except ACTION_ERRORS as exc:
             self.notify(str(exc), severity="error")
             return
         self.follow = True
@@ -1159,7 +1516,7 @@ class BuildWheelApp(App[None]):
     def _decide(self, decision: str) -> None:
         try:
             self.notify(decide(self.root, decision))
-        except (PlanError, LaunchError) as exc:
+        except ACTION_ERRORS as exc:
             self.notify(str(exc), severity="error")
         self.refresh_view()
 
@@ -1211,7 +1568,7 @@ class BuildWheelApp(App[None]):
             return
         try:
             self.notify(reply(self.root, task, answer))
-        except (PlanError, LaunchError, OSError) as exc:
+        except ACTION_ERRORS as exc:
             self.notify(str(exc), severity="error")
         self.refresh_view()
 
@@ -1226,9 +1583,18 @@ class BuildWheelApp(App[None]):
 
     def action_edit(self) -> None:
         editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        problem = None
         with self.suspend():
-            subprocess.run([*shlex.split(editor), str(plan_path(self.root))])
+            try:
+                subprocess.run([*shlex.split(editor), str(plan_path(self.root))])
+            except (OSError, ValueError) as exc:  # not installed, or a stray quote in the variable
+                problem = exc
+        if problem:
+            self.notify(f"Can't open the editor {editor!r}: {problem}. Set VISUAL or EDITOR.", severity="error")
         self.refresh_view()
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
 
     def _runtime_role(self) -> str | None:
         """What `m` sets up: "project" for the model types on the project row, else the role selected or highlighted,

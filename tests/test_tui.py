@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import tempfile
@@ -7,11 +8,16 @@ from unittest import mock
 
 from audit_fixture import pass_audit
 from build_wheel.activity import RunStore
+from build_wheel.graph import MessageStore
 from build_wheel.models import Plan
 from build_wheel.plan import load_plan, plan_path, save_plan, template_plan
+from build_wheel.runner import Message
 from textual.screen import ModalScreen
 
-from build_wheel.tui import BuildWheelApp, _event_line, _pi_models, activity_events, load_view, render_header, render_role, render_task, role_rows, task_rows
+from build_wheel.tui import (
+    BuildWheelApp, EventLog, HelpScreen, _activity_line, _event_line, _markdown, _pi_models, activity_events, activity_rows, load_view,
+    render_attention, render_header, render_project, render_role, render_task, role_rows, task_rows,
+)
 
 # the user's own ~/.build_wheel/models.json stays out of the tests
 mock.patch("build_wheel.plan.models_path", return_value=Path(tempfile.mkdtemp()) / "models.json").start()
@@ -152,11 +158,171 @@ class ViewTests(unittest.TestCase):
             )
             view = load_view(root)
         self.assertEqual(view.tasks[0].status, "blocked")
-        self.assertIn("build needs: log in to CHARLS", render_header(view).plain)
+        self.assertIn("build needs you · t to reply", render_attention(view, "build").plain)
+        self.assertIn("log in to CHARLS", render_attention(view, "build").plain)
         self.assertIn("needs you    log in to CHARLS", render_task(view, "build").plain)
         self.assertIn("manual files .build_wheel/cells/qa/manual/build/", render_task(view, "build").plain)
         self.assertIn("qa is blocked on build, needs: log in to CHARLS", render_activity(view, "build"))
         self.assertEqual(activity_events(view, "build"), [2, 1, 0])
+
+    def test_a_long_question_is_shown_whole(self):
+        question = "log in to CHARLS, then " + "x" * 600 + " and put the files in manual/build/"
+        state = {"status": "blocked", "run_id": "r1", "completed": [], "started_at": 0}
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, state=state)
+            RunStore(root).activity.emit("task_blocked", role="qa", task="build", detail=question)
+            RunStore(root).activity.emit("agent_text", role="qa", task="build", detail=question)
+            view = load_view(root)
+            self.assertEqual((view.tasks[0].error, len(view.events[1]["detail"])), (question, 500))
+            # a log from before questions were kept whole: the state has the rest
+            cut = [{"time": 10, "event": "task_started", "role": "qa", "task": "build"}, {"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": question[:500]}]
+            make_project(root, state={**state, "asked": {"build": {"session": "s", "reason": question}}}, events=cut, plan=False)
+            view = load_view(root)
+        self.assertIn(question, render_attention(view, "build").plain)
+        self.assertIn(question, render_task(view, "build").plain)
+
+    def test_a_waiting_task_lists_only_messages_nobody_read(self):
+        def message(text, sent):
+            return {"time": sent, "event": "message_sent", "role": "qa", "task": "build", "to": "coordinator", "detail": text}
+
+        first = [
+            message("old news", 1),
+            {"time": 2, "event": "task_started", "role": "coordinator", "task": "plan"},
+            message("while it ran", 3),
+            {"time": 4, "event": "task_completed", "role": "coordinator", "task": "plan"},
+        ]
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, state=RUNNING["state"], events=first)
+            store = MessageStore(root)
+            for text in ("old news", "while it ran"):
+                store.add(Message("qa", "coordinator", text))
+            store.mark_read("coordinator", 1)
+            waiting = render_task(load_view(root), "report").plain
+            make_project(root, events=[*first, {"time": 5, "event": "task_started", "role": "coordinator", "task": "report"}], plan=False)
+            running = render_task(load_view(root), "report").plain
+            (root / ".build_wheel/messages.json").write_text("{")
+            self.assertEqual(load_view(root).unread, [])
+        for detail in (waiting, running):
+            self.assertIn("inbox        1 new message\n  qa: while it ran", detail)
+            self.assertNotIn("old news", detail)
+
+    def test_outputs_a_rerun_set_aside_are_found_where_they_went(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            data = template_plan()
+            data["tasks"] = [{"id": "build", "role": "qa", "prompt": "build", "outputs": {"a.csv": "rows", "b.csv": "columns"}}]
+            save_plan(plan_path(root), Plan.from_dict(data))
+            make_project(root, state={"status": "stopped", "run_id": "r1"}, events=[{"time": 1, "event": "task_started", "role": "qa", "task": "build"}], plan=False)
+            for iteration, names in ((2, ["a.csv"]), (9, ["a.csv"]), (10, ["a.csv", "b.csv"])):
+                kept = root / f".build_wheel/cells/qa/out/build.before-iteration-{iteration}"
+                kept.mkdir(parents=True)
+                for name in names:
+                    (kept / name).write_text("x")
+            detail = render_task(load_view(root), "build").plain
+            self.assertIn("delivered    ✓ all 2 outputs\n             set aside for a rerun in .build_wheel/cells/qa/out/build.before-iteration-10/", detail)
+            out = root / ".build_wheel/cells/qa/out/build"
+            out.mkdir()
+            (out / "a.csv").write_text("x")
+            detail = render_task(load_view(root), "build").plain
+        self.assertIn("delivered    1 of 2 outputs · ✗ b.csv missing\n             in .build_wheel/cells/qa/out/build/", detail)
+        self.assertIn("✗ b.csv  missing: columns", detail)
+
+    def test_reports_show_bold_code_links_and_headings_styled(self):
+        text = _markdown("## Result\n- **All `42` pass**, see [prior](out/prior.md)\n| a | 2 * 3 |")
+        self.assertEqual(text.plain, "Result\n- All 42 pass, see prior (out/prior.md)\n| a | 2 * 3 |")
+        styled = {(text.plain[span.start : span.end], str(span.style)) for span in text.spans}
+        self.assertLessEqual({("Result", "bold"), ("All 42 pass", "bold"), ("42", "cyan"), ("prior", "underline")}, styled)
+
+    def test_activity_folds_tool_calls_in_a_row_and_leaves_out_what_the_selection_says(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            calls = [
+                {"time": 23 + n, "event": "agent_tool", "role": "integrator", "task": "review", "detail": f"read {root}/.build_wheel/cells/integrator/out/{n}.md"}
+                for n in range(3)
+            ]
+            note = {"time": 30, "event": "agent_text", "role": "integrator", "task": "review", "detail": "**done**"}
+            other = {"time": 31, "event": "agent_tool", "role": "qa", "task": "review", "detail": "bash pytest"}
+            next_day = {**other, "time": 31 + 86400}
+            make_project(root, state=RUNNING["state"], events=[*RUNNING["events"], *calls, note, other, next_day])
+            view = load_view(root)
+        self.assertEqual(activity_rows(view, "review"), [[9], [8], [7], [6, 5, 4], [3]])  # one row per agent and day
+        line = _activity_line(view, "review", view.events[6], 3).plain
+        self.assertTrue(line.endswith("▸ 3 calls, last: read out/2.md"), line)
+        self.assertTrue(_activity_line(view, "review", view.events[7]).plain.endswith("· done"))
+        self.assertTrue(_activity_line(view, "review", view.events[8]).plain.endswith("› qa · bash pytest"))
+        self.assertTrue(_activity_line(view, "role:qa", view.events[8]).plain.endswith("› review · bash pytest"))
+
+    def test_the_log_is_read_on_from_where_it_stopped(self):
+        event = {"time": 1, "event": "run_started", "detail": "r1"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.jsonl"
+            log = EventLog(path)
+            self.assertEqual(log.read().events, [])
+            line = json.dumps(event).encode() + b"\n"
+            path.write_bytes(line + line[:10])
+            self.assertEqual((len(log.read().events), log.unreadable), (1, 0))
+            with path.open("ab") as stream:
+                stream.write(line[10:] + b"junk\n")
+            self.assertEqual((len(log.read().events), log.unreadable), (2, 1))  # the half line once whole, and nothing twice
+            path.write_bytes(line)  # a new, shorter log
+            self.assertEqual((len(log.read().events), log.unreadable), (1, 0))
+            path.unlink()
+            self.assertEqual(log.read().events, [])
+
+    def test_unreadable_log_lines_are_skipped_and_counted(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            log = root / ".build_wheel/activity.jsonl"
+            good = log.read_bytes().removesuffix(b'{"half-writ')
+            log.write_bytes(good + b'3\n{"event":"task_started","task":"review"}\n{"time":1,"event":"x","detail":7}\n{"x\xe4\n{"half-writ')
+            view = load_view(root)
+        self.assertEqual((len(view.events), view.unreadable), (4, 4))  # the line still being written doesn't count
+        self.assertEqual(view.tasks[1].status, "running")
+
+    def test_a_damaged_state_file_is_not_a_run_that_never_started(self):
+        for damaged in (b'{"status": "runn', b"\xff\xfe{}", b"[]"):
+            with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+                root = Path(directory)
+                make_project(root, **RUNNING)
+                (root / ".build_wheel/state.json").write_bytes(damaged)
+                view = load_view(root)
+            self.assertEqual(view.status, "state unreadable")
+            self.assertIn("Can't read .build_wheel/state.json", render_attention(view, None).plain)
+            self.assertNotIn("0/3", render_header(view).plain)
+
+    def test_the_way_to_continue_names_the_plan_errors_that_block_it(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            failed = [
+                {"time": 30, "event": "task_failed", "role": "qa", "task": "build", "detail": "boom"},
+                {"time": 31, "event": "decision_stopped", "role": "coordinator", "task": "build", "detail": "no data exists"},
+            ]
+            make_project(root, state={"status": "failed", "run_id": "r1"}, events=failed)
+            self.assertRegex(render_attention(load_view(root), None).plain, r"The run failed · fix \d+ plan errors to continue")
+            make_project(root, state={"status": "stopped", "run_id": "r1"}, plan=False)
+            self.assertRegex(render_header(load_view(root)).plain, r"stopped on request · fix \d+ plan errors to continue")
+            pass_audit(root, "report")
+            self.assertIn("stopped on request · s to continue", render_header(load_view(root)).plain)
+            self.assertEqual(render_attention(load_view(root), None).plain, "")
+            make_project(root, state={"status": "failed", "run_id": "r1"}, plan=False)
+            attention = render_attention(load_view(root), None).plain
+        self.assertIn("The run failed · s to continue", attention)
+        self.assertIn("coordinator stopped the run at build: no data exists", attention)  # why it ended, not the first failure
+
+    def test_the_plan_check_leads_with_problems_and_ends_with_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_project(root)
+            broken = render_project(load_view(root)).plain
+            pass_audit(root, "report")
+            clean = render_project(load_view(root)).plain
+        self.assertLess(broken.index("✗ "), broken.index("⚠ "))
+        self.assertLess(broken.index("⚠ "), broken.index("Brief"))
+        self.assertLess(clean.index("notes to confirm"), clean.index("Brief"))
+        self.assertLess(clean.index("Brief"), clean.index("[covered]"))
 
     def test_a_person_answering_keeps_the_task_waiting_until_their_answer_lands(self):
         blocked = [
@@ -188,8 +354,8 @@ class ViewTests(unittest.TestCase):
             self.assertIn("Result  not run yet", render_task(view, "build").plain)
             self.assertIn("delivers     table.csv: one row per site, mmHg", render_task(view, "build").plain)
             detail = render_task(view, "report").plain
-            self.assertIn("needs        ○ build", detail)
-            self.assertIn("takes        table.csv from build", detail)
+            self.assertIn("needs        ○ build: table.csv\n", detail)
+            self.assertNotIn("can write", detail)  # as its role, on the Roles tab
             # once it ran: its deliverables, the messages it sent and its agent's report
             out = root / ".build_wheel/cells/qa/out/build"
             out.mkdir(parents=True)
@@ -207,7 +373,8 @@ class ViewTests(unittest.TestCase):
                 plan=False,
             )
             done = render_task(load_view(root), "build").plain
-        self.assertIn("delivered    ✓ table.csv  2.0 KB\n             in .build_wheel/cells/qa/out/build/", done)
+        self.assertIn("delivered    ✓ table.csv\n             in .build_wheel/cells/qa/out/build/", done)
+        self.assertIn("delivers     ✓ table.csv  2.0 KB: one row per site, mmHg", done)
         self.assertIn("sent         qa → coordinator: table ready", done)
         self.assertIn("Built the table; 3 checks pass.", done)
         self.assertNotIn("BUILD_WHEEL_MESSAGE", done)
@@ -249,7 +416,8 @@ class ViewTests(unittest.TestCase):
         self.assertIn("gate         passed: verified", render_task(finished, "check").plain)
         self.assertIn("qa finished check: passed: verified", render_activity(finished, "check"))
         rows = {key: [cell.plain for cell in cells] for key, cells in role_rows(view)}
-        self.assertEqual(rows["role:analyst"], ["●", "analyst", "1/2", "0/1 tasks"])
+        self.assertEqual(rows["role:analyst"], ["●", "analyst", "1/2", "0/1"])
+        self.assertEqual(rows["role:coordinator"][2], "")  # idle
         self.assertEqual(rows["role:qa"][0], "●")  # reviewing draw
         analyst = render_role(view, "analyst").plain
         self.assertIn("● analyst#2 on draw", analyst)
@@ -258,6 +426,7 @@ class ViewTests(unittest.TestCase):
         qa = render_role(view, "qa").plain
         self.assertIn("reviews      draw", qa)
         self.assertIn("sends back   check → draw", qa)
+        self.assertIn("can write    results/draw, .build_wheel/cells/analyst", render_task(view, "draw").plain)  # narrower than its role
         tasks = {key: [cell.plain for cell in cells] for key, cells in task_rows(view)}
         self.assertEqual(tasks["draw"][1:], ["1", "draw", "✎1 20s", "analyst#2"])
         self.assertNotIn("←", " ".join(tasks["check"]))
@@ -362,6 +531,50 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.selected, "build")
                 self.assertIn("qa → coordinator: built and tested  (read at #3 report)", str(app.query_one("#detail-body").render()))
 
+    async def test_folded_calls_open_with_enter_and_stay_open_as_more_arrive(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            calls = [{"time": 23 + n, "event": "agent_tool", "role": "integrator", "task": "review", "detail": f"read {n}.md"} for n in range(3)]
+            make_project(root, state=RUNNING["state"], events=[*RUNNING["events"], *calls])
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(120, 40)) as pilot:
+                tree = app.query_one("#activity")
+                self.assertEqual([node.data for node in tree.root.children], [(6, 5, 4), 3])
+                await pilot.press("l")
+                detail = str(app.query_one("#detail-body").render())
+                self.assertIn("3 tool calls by integrator on review", detail)
+                self.assertIn("read 3", detail)
+                self.assertTrue(app.check_action("runtime", ()))  # m: the model of the role that made them
+                await pilot.press("enter", "down", "down")
+                self.assertEqual(tree.cursor_node.data, 5)
+                with (root / ".build_wheel/activity.jsonl").open("a") as log:
+                    log.write("\n" + json.dumps({**calls[0], "time": 40}) + "\n")
+                app.refresh_view()
+                await pilot.pause()
+                self.assertEqual([node.data for node in tree.root.children[0].children], [7, 6, 5, 4])
+                self.assertEqual(tree.cursor_node.data, 5)
+                self.assertLessEqual(tree.virtual_size.width, tree.size.width)
+
+    async def test_a_run_that_is_not_going_refreshes_only_when_its_files_change(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, state={"status": "stopped", "run_id": "r1"})
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(120, 40)) as pilot:
+                app._tick()
+                with mock.patch.object(app, "refresh_view") as refresh:
+                    app._tick()
+                    refresh.assert_not_called()
+                    await pilot.press("question_mark")
+                    make_project(root, state={"status": "completed", "run_id": "r1"}, plan=False)
+                    app._tick()
+                    refresh.assert_not_called()  # a dialog is open
+                    await pilot.press("escape")
+                app._tick()
+                self.assertEqual(app.view.status, "completed")
+                self.assertIn("COMPLETED", str(app.query_one("#status").render()))
+                self.assertFalse(app.check_action("resume", ()))
+
     async def test_activity_and_the_dependency_marks_follow_the_selection(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
             root = Path(directory)
@@ -406,7 +619,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch("build_wheel.tui.decide", return_value="approved the rerun; continued r1") as decide:
                 async with app.run_test(size=(120, 40)) as pilot:
                     self.assertFalse(app.check_action("resume", ()))  # the run waits for the decision, not a plain continue
-                    self.assertIn("a approves going back", str(app.query_one("#status").render()))
+                    self.assertTrue(app.query_one("#attention").display)
+                    self.assertIn("review proposes going back to build · a approves, n keeps the results\nweak", str(app.query_one("#attention-body").render()))
                     await pilot.press("a")
                     decide.assert_not_called()
                     await pilot.press("a")
@@ -476,7 +690,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             env = {key: value for key, value in os.environ.items() if key != "REX_BLOCK"}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch("build_wheel.tui.reply", return_value="replied") as reply:
                 async with app.run_test(size=(120, 40)) as pilot:
-                    self.assertIn("t to reply", str(app.query_one("#status").render()))
+                    self.assertIn("build needs you · t to reply", str(app.query_one("#attention-body").render()))
                     await pilot.press("t")
                     self.assertIn("build-wheel attach", str(app.screen.query_one(".hint").render()))
                     await pilot.press("o", "k", "enter")
@@ -496,6 +710,58 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             options = json.loads(kwargs["input"])["layout"]["block"]["options"]
             self.assertEqual(options["command"][-3:], ["attach", str(root), "build"])
             self.assertEqual(set(options["env"]), {"PATH"})
+
+    async def test_a_damaged_state_offers_no_start_and_no_reply(self):
+        blocked = [{"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in"}]
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, events=blocked)
+            pass_audit(root, "report")
+            (root / ".build_wheel/state.json").write_text("{")
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(120, 40)):
+                for action in ("start", "resume", "reply"):
+                    self.assertFalse(app.check_action(action, ()))
+
+    async def test_an_editor_that_is_not_installed_is_reported(self):
+        for editor in ("no-such-editor", "vi '"):
+            with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"VISUAL": editor}):
+                root = Path(directory)
+                make_project(root)
+                app = BuildWheelApp(root)
+                async with app.run_test(size=(120, 40)) as pilot:
+                    with mock.patch.object(app, "suspend", contextlib.nullcontext), mock.patch.object(app, "notify") as notify:
+                        await pilot.press("e")
+                    self.assertIn("Can't open the editor", notify.call_args.args[0])
+
+    async def test_help_explains_the_symbols_and_keys_and_the_lists_have_headers(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(80, 24)) as pilot:
+                table = app.query_one("#tasks")
+                self.assertEqual([column.label.plain for column in table.ordered_columns], ["", "#", "Task", "↻ ✎ Time", "Role"])
+                self.assertFalse(app.query_one("#attention").display)  # nothing waits for a person
+                await pilot.press("question_mark")
+                self.assertIsInstance(app.screen, HelpScreen)
+                text = str(app.screen.query_one("#help Static").render())
+                self.assertIn("⊘  blocked: waits for you", text)
+                self.assertIn("Start run / Continue run", text)
+                await pilot.press("question_mark")
+                self.assertNotIsInstance(app.screen, ModalScreen)
+
+    async def test_a_long_question_leaves_room_for_the_task_list_on_a_small_terminal(self):
+        blocked = [{"time": 20, "event": "task_blocked", "role": "qa", "task": "build", "detail": "log in " * 200}]
+        with tempfile.TemporaryDirectory() as directory, runner(alive=False):
+            root = Path(directory)
+            make_project(root, state={"status": "blocked", "run_id": "r1"}, events=blocked)
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(80, 24)) as pilot:
+                self.assertGreaterEqual(app.query_one("#main").size.height, 10)
+                await pilot.press("l")
+                await pilot.pause()
+                self.assertGreaterEqual(app.query_one("#main").size.height, 8)
 
     async def test_a_crashed_run_offers_continue(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=False):
