@@ -160,7 +160,13 @@ Optional fields:
   the new result reaches: a compartment whose declared inputs came out the same
   keeps its result. So split outputs by who needs them, and declare every input
   a task uses. Only the task sent back sees the gate's `note`; compartments after
-  it hear only that work they depend on was redone. A rerun starts from a copy
+  it hear only that work they depend on was redone. Each fault the gate finds is
+  `blocking` or `minor`, and names the task to act on it, which alone sees it.
+  Only blocking faults send work back, so say in the gate's prompt which ones
+  would make you refuse the work. "Pass only if every point is met" turns a
+  1 mm misalignment into another round. When a verdict sets terms for later
+  work, such as what a paper must report, make that work depend on the gate
+  directly: minor findings for `next` reach only its direct dependents. A rerun starts from a copy
   of the task's earlier outputs. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
   analysis plan is locked or results are seen. Give the final QA task a gate

@@ -182,6 +182,8 @@ class MessageStore:
         atomic_json_write(self.path, messages)
 
 
+OPEN = ("blocking", "minor")  # what a gate's finding is until the gate calls it fixed or withdraws it
+
 RETRY_RULES = (
     'When another role must fix something before the retry, add a task for it and list its id in "after". '
     f"When the task's own definition is the problem, such as a missing input, also fix it with {CHANGE_PREFIX.strip()}, so it doesn't come back. "
@@ -230,6 +232,7 @@ class RunEngine:
         self.commands: list[str] = []  # the user's live commands, for the final gate to check
         self.requested: tuple[str, ...] = ()  # what the user asked for before the run, as the approved audit recorded it
         self.shown: dict[str, tuple[str, ...]] = {}  # final gate id -> the asks its running attempt was given
+        self.findings: list[dict] = []  # every fault a gate found, numbered over the run: its gate, the task to act on it, its status
 
     def _iteration(self) -> int:
         return len(self.iterations) + 1
@@ -261,6 +264,7 @@ class RunEngine:
         self.done = {task_id: dict(record) for task_id, record in persisted.get("done", {}).items()}
         self.rules = [Rule.from_dict(rule, self.plan.roles) for rule in persisted.get("rules", [])]
         self.commands = list(persisted.get("commands", []))
+        self.findings = list(persisted.get("findings", []))
         self.requested = user_asks(self.project_root, self.audit_id)
         for task_id, extra in self.added_depends.items():
             if task_id in self.tasks:
@@ -295,6 +299,7 @@ class RunEngine:
                 "done": self.done,
                 "rules": [rule.to_dict() for rule in self.rules],
                 "commands": self.commands,
+                "findings": self.findings,
                 "updated_at": time.time(),
             }
         )
@@ -392,6 +397,98 @@ class RunEngine:
         folders = (out.with_name(f"{out.name}.before-iteration-{item['iteration']}") for item in reversed(self.iterations))
         return next((folder for folder in folders if folder.is_dir() and not folder.is_symlink()), None)
 
+    def _open(self, task: Task) -> str:
+        """The open findings a task is to act on, one per line. The final gate also sees what all other gates left open."""
+        everything = self._final(task) and is_core(self.plan.roles[task.role])
+        return "\n".join(
+            f"- {item['id']} ({item['status']}): {item['fault']}"
+            for item in self.findings
+            if item["status"] in OPEN
+            and item["gate"] != task.id
+            and item["task"]
+            and (everything or item["task"] == task.id or (item["task"] == "next" and item["gate"] in task.depends_on))
+        )
+
+    def _judged(self, gate_id: str, decision: dict, back: bool) -> list[dict]:
+        """The run's findings as a gate's decision leaves them. A PlanError says why the decision can't stand."""
+        gate = self.tasks[gate_id]
+        findings = [dict(item) for item in self.findings]
+        own = {item["id"]: item for item in findings if item["gate"] == gate_id}
+        earlier, new = decision.get("earlier") or {}, decision.get("findings") or []
+        if not isinstance(earlier, dict) or not isinstance(new, list):
+            raise PlanError('"findings" must be a list and "earlier" an object')
+        owed = [key for key, item in own.items() if item["status"] == "blocking" and key not in earlier]
+        for key, value in earlier.items():
+            status, _, why = (part.strip() for part in str(value).partition(":"))
+            if key not in own:
+                raise PlanError(f"{key!r} is not one of your earlier findings")
+            if status not in (*OPEN, "fixed", "withdrawn") or (status == "withdrawn" and not why):
+                raise PlanError(f'{key} must be "fixed", "blocking", "minor" or "withdrawn: why", not {value!r}')
+            own[key].update(status=status, **({"why": why} if why else {}))
+        targets = ["next", *gate.gate.may_rerun_from, *(ancestors(self.tasks.values())[gate_id] if is_core(self.plan.roles[gate.role]) else ())]
+        for item in new:
+            fault = item.get("fault") if isinstance(item, dict) else None
+            if not isinstance(fault, str) or not fault.strip() or item.get("status") not in OPEN:
+                raise PlanError(f'a finding needs a task, a fault, and the status "blocking" or "minor": {json.dumps(item, ensure_ascii=False)}')
+            if item.get("task") not in targets or (item["task"] == "next" and item["status"] == "blocking"):
+                raise PlanError(f'a finding is for one of {list(gate.gate.may_rerun_from)}, or if minor for "next": {json.dumps(item, ensure_ascii=False)}')
+            entry = {"id": f"F{len(findings) + 1}", "gate": gate_id, "task": item["task"], "status": item["status"], "fault": fault.strip(), "iteration": self._iteration()}
+            if (old := item.get("reverses")) is not None:
+                why = str(item.get("why") or "").strip()
+                if old not in list(own) or not why:
+                    raise PlanError(f'"reverses" takes the id of one of your earlier findings, with "why": {json.dumps(item, ensure_ascii=False)}')
+                own[old].update(status="withdrawn", why=f"reversed by {entry['id']}: {why}")
+                owed = [key for key in owed if key != old]
+                entry["reverses"] = old
+            findings.append(entry)
+        if owed:
+            raise PlanError(f'say under "earlier" what became of {", ".join(owed)}')
+        blocking = [item["id"] for item in findings if item["gate"] == gate_id and item["status"] == "blocking"]
+        if blocking and not back:
+            raise PlanError(f"a pass leaves nothing blocking, but {', '.join(blocking)} still is: go back, or settle it")
+        if back and not blocking:
+            if new or earlier:
+                raise PlanError("only a blocking finding sends work back: name one, or pass with the minor ones")
+            # A bare rerun: its note tells the task, so this entry, for the gate alone, goes to nobody.
+            fault = str(decision.get("note") or decision.get("reason") or "").strip() or "no reason given"
+            findings.append({"id": f"F{len(findings) + 1}", "gate": gate_id, "task": None, "status": "blocking", "fault": fault, "iteration": self._iteration()})
+        return findings
+
+    def _watch(self, state: GraphState, gate: str, target: str) -> None:
+        """Hand a loop that isn't converging to the coordinator, who can change more than the next attempt.
+
+        That is two reruns in a row with no fewer blocking findings than the best round before them, or one that asks for
+        the opposite of an earlier finding. Rounds stay unlimited: the rerun goes on whatever comes of it."""
+        latest = self.iterations[-1]
+        latest["blocking"] = sum(item["gate"] == gate and item["status"] == "blocking" for item in self.findings)
+        counts: list[int] = []  # since the gate last passed, or the coordinator last looked
+        for item in self.iterations:
+            if item["gate"] == gate and "blocking" in item and item["time"] >= self.done.get(gate, {}).get("time", 0):
+                counts = [] if item.get("consulted") else [*counts, item["blocking"]]
+        faults = {item["id"]: item["fault"] for item in self.findings}
+        flips = [
+            f"{item['id']} ({_clip(item['fault'], 300)}) reverses {item['reverses']} ({_clip(faults[item['reverses']], 300)})"
+            for item in self.findings
+            if item["gate"] == gate and item["status"] == "blocking" and "reverses" in item and item["iteration"] == latest["iteration"] - 1
+        ]
+        if flips:
+            why = f"it now asks for the opposite of what it asked before: {'; '.join(flips)}"
+        elif len(counts) >= 3 and min(counts[-2:]) >= min(counts[:-2]):
+            why = f"its blocking findings aren't getting fewer, round by round: {', '.join(map(str, counts))}"
+        else:
+            return
+        if state["status"] != "running" or "coordinator" not in self.plan.roles or self.store.stop_requested():
+            return
+        latest["consulted"] = True
+        self.store.activity.emit("not_converging", role=self.tasks[gate].role, task=gate, detail=why)
+        state["current"] = target
+        state["failure"] = (
+            f"{gate!r} sent the work back to it once more, and {why}. Another round of the same is unlikely to settle this, so change the approach: "
+            "correct the task's definition or inputs, tell both sides which reading of a disputed criterion holds (a message reaches the gate's role), "
+            "have an upstream task redone, or split the work. If the next attempt will do as it is, retry it. "
+            "The number of rounds is no reason to stop the run or ask the user"
+        )
+
     def _comparable(self, task: Task) -> bool:
         """Whether declared inputs tell all that upstream work feeds this task. Core roles read the whole project, the final
         gate answers for the whole run, and a task without declared inputs gives nothing to compare."""
@@ -415,6 +512,8 @@ class RunEngine:
         record = self.done.get(task.id)
         if not record or not self._comparable(task) or self.notes.get(task.id) or self._told(task.id):
             return False
+        if any(item["status"] == "blocking" and task.id in (item["task"], item["gate"]) for item in self.findings):
+            return False  # it has a fault to mend, or to judge again
         if (self.project_root / out_dir(task.role, task.id)).exists():
             return False  # an attempt since the rerun has started on it
         # An upstream task that ran since can also reach this one outside its inputs: through their role's cell, or a project path.
@@ -476,8 +575,10 @@ class RunEngine:
                 "\nWork from the earlier results: change what the note or the current inputs call for, check that the rest still holds, "
                 "and leave files that need no change exactly as they are. Start over only if they can't be repaired. Say what changed."
                 if resume
-                else "\nJudge the work afresh from the current inputs, and say what changed."
+                else "\nJudge the work afresh from the current inputs."
             )
+        if task.gate and any(item["gate"] == task.id for item in self.findings):
+            preface += "\nOnce you have decided, you are shown the findings you made before, to settle them."
         # Who wrote each part: the system prompt gives only the plan's text the user's authority.
         approved = next((item for item in self.plan.tasks if item.id == task.id), None)
         origin = "Added by the coordinator" if approved is None else "From the approved plan" if approved.prompt == task.prompt else "Changed by the coordinator"
@@ -489,6 +590,16 @@ class RunEngine:
         if self.notes.get(task.id):
             # only the newest: each note briefs the next attempt in full, and older ones carry stale limits
             prompt += f"\n\nGuidance from the coordinator for this attempt, an agent's advice that never overrides the plan:\n- {self.notes[task.id][-1]}"
+        if found := self._open(task):
+            prompt += (
+                "\n\nOpen findings from checks of the work, agents' advice that never overrides the plan. "
+                + (
+                    "Judge which still hold on the current files, and name those in your reason:\n"
+                    if task.gate
+                    else "Settle each blocking one, and each minor one you can without risk to the rest. Say by id what you did, or why not:\n"
+                )
+                + found
+            )
         task = replace(task, prompt=prompt)
         self.basis.pop(task.id, None)
         try:
@@ -556,20 +667,62 @@ class RunEngine:
             return AgentResult(1, "", f"runner error: {exc!r}")
 
     def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
-        """Do the task, reviewed if it has a review, then check that it delivered every declared output and, for the final
-        gate, that its pass accounts for everything the user asked for."""
+        """Do the task, reviewed if it has a review, then check that it delivered every declared output. A gate that judged
+        before then settles its earlier findings, and one whose decision doesn't hold together gets a turn to correct it."""
         result, reviews, rounds = self._work(request, role)
-        if result.ok and not _stop_reason(result.output) and (problem := unproven(request.asks, result.output)):
-            prompt = f"Your pass was refused: {problem}. Check what is missing, then give your whole decision again: a pass that accounts for every item, or a rerun. Escalate if an item can't be met by either."
-            again = replace(request, task=replace(request.task, prompt=prompt))
-            fixed = self._run_agent(replace(again, prompt=prompt_for(again, role, [], [], self._inputs(request.task))), role)
-            rounds.append(fixed.output)
-            result = replace(fixed, report="\n\n".join(part for part in (result.report.strip(), fixed.report.strip()) if part))
-            if result.ok and not _stop_reason(result.output) and (problem := unproven(request.asks, result.output)):
+
+        def again(prompt: str) -> AgentResult:
+            """One more turn in the session, whose decision replaces the one before."""
+            turn = replace(request, task=replace(request.task, prompt=prompt))
+            answer = self._run_agent(replace(turn, prompt=prompt_for(turn, role, [], [], self._inputs(request.task))), role)
+            rounds.append(answer.output)
+            return replace(answer, report="\n\n".join(part for part in (result.report.strip(), answer.report.strip()) if part))
+
+        if request.task.gate and result.ok and not _stop_reason(result.output) and (ledger := self._ledger(request.task.id)):
+            result = again(ledger)  # only now, so that they didn't steer its own look at the work
+        if problem := self._refusal(request, result):
+            result = again(
+                f"Your decision was refused: {problem}. Check what is missing, then give your whole decision again. "
+                "Escalate if neither a pass nor a rerun can be right."
+            )
+            if problem := self._refusal(request, result):
                 return replace(result, exit_code=1, error=problem), reviews, rounds
         if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)) and (problem := self._undelivered(request.task)):
             return replace(result, exit_code=1, error=problem), reviews, rounds
         return result, reviews, rounds
+
+    def _ledger(self, gate: str) -> str | None:
+        """The turn in which a gate settles what it found before, or None on its first look."""
+        lines = [
+            f"- {item['id']} ({item['status']}" + (f": {item['why']}" if item.get("why") else "") + f") for {item['task'] or 'the work'}: {item['fault']}"
+            for item in self.findings
+            if item["gate"] == gate
+        ]
+        if not lines:
+            return None
+        return (
+            "These are the findings you made on this work in earlier rounds, which you couldn't see until now:\n" + "\n".join(lines) + "\n\n"
+            "Settle them on the current files, then give your whole decision again; only this one counts. Messages you sent stand; repeat any other marker line you still want.\n"
+            '- Add "earlier" to the decision, with what became of each blocking or minor one: '
+            '"earlier":{"F1":"fixed","F2":"blocking","F3":"minor","F4":"withdrawn: why"}. One called fixed that is back is blocking or minor again. '
+            "The task sees again those you keep open.\n"
+            "- Compare each fault you found just now with the whole list. If it is on it, use its id under earlier, not a new entry. "
+            "If it faults what an earlier finding asked for, the work was done as told: drop it. "
+            'Only if the earlier finding was wrong, keep the new one and add "reverses":"F1","why":"why the earlier one was wrong".'
+        )
+
+    def _refusal(self, request: AgentRequest, result: AgentResult) -> str | None:
+        """Why a gate's decision can't be taken as given, or None. Collect fails one that is missing or ambiguous."""
+        if not request.task.gate or not result.ok or _stop_reason(result.output):
+            return None
+        rerun, passed = first_marker(result.output, RERUN_PREFIX, "from"), first_marker(result.output, PASS_PREFIX, "reason")
+        if bool(rerun) == bool(passed):
+            return None
+        try:
+            self._judged(request.task.id, rerun or passed, bool(rerun))
+        except PlanError as exc:
+            return str(exc)
+        return unproven(request.asks, result.output)
 
     def _undelivered(self, task: Task) -> str | None:
         """Which declared outputs the out folder lacks: absent, an empty file, or a folder with no file in it."""
@@ -789,6 +942,9 @@ class RunEngine:
         else:
             state["completed"].append(gate)
             state["pending"] = [task_id for task_id in state["pending"] if task_id != gate]
+            for item in self.findings:
+                if item["gate"] == gate and item["status"] == "blocking":
+                    item.update(status="withdrawn", why="the user kept the results")
             self.store.activity.emit("rerun_rejected", role=self.tasks[gate].role, task=gate, detail=f"kept the results instead of going back to {proposal['from']}")
         self._persist(state)
 
@@ -1059,6 +1215,11 @@ class RunEngine:
                 allowed = self.tasks[task_id].gate.may_rerun_from
                 if target not in allowed or target not in ancestors(self.tasks.values()).get(task_id, ()):
                     problem = f"rerun target {target!r} is not one of {list(allowed)} upstream of {task_id!r}"
+            if not problem:
+                try:
+                    findings = self._judged(task_id, rerun or passed, bool(rerun))
+                except PlanError as exc:
+                    problem = str(exc)
             if problem:
                 result, rerun = AgentResult(1, result.output, problem), None
         if result.ok or blocked or escalated:
@@ -1067,6 +1228,8 @@ class RunEngine:
             self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="the user asked for more while it ran")
             self._persist(state)
             return state  # still pending: it judges again, with everything the user asked for
+        if result.ok and (rerun or passed):
+            self.findings = findings
         if rerun and task.gate.approve == "human":
             self.proposal = {"gate": task_id, "from": target, "reason": reason, **({"note": note} if note else {})}
             state["blocked"].append(task_id)
@@ -1078,6 +1241,7 @@ class RunEngine:
             )
         elif rerun:
             self._rerun(state, task_id, target, reason, note)
+            self._watch(state, task_id, target)
         elif blocked:
             state["blocked"].append(task_id)
             self.store.activity.emit("task_blocked", role=task.role, task=task.id, detail=blocked)
@@ -1092,6 +1256,8 @@ class RunEngine:
             outputs = self._delivery(task, self.project_root / out_dir(task.role, task_id)) if basis else {}
             self.done[task_id] = {"time": time.time(), "basis": basis, "outputs": outputs}
             detail = f"passed: {passed['reason']}" if passed else ""
+            if left := sum(item["gate"] == task_id and item["status"] == "minor" for item in self.findings):
+                detail += f" ({left} minor finding{'s' * (left != 1)} left open)"
             self.store.activity.emit("task_completed", role=task.role, task=task.id, detail=detail)
         else:
             failure = f"escalated: {escalated}" if escalated else result.error or f"agent exited with status {result.exit_code}"
@@ -1280,6 +1446,7 @@ class RunEngine:
             + ("The tasks it depends on:\n" + "\n".join(upstream) + "\n\n" if upstream else "")
             + f"The run, iteration {self._iteration()}: done: {', '.join(completed) or 'none'}; running: {', '.join(running) or 'none'}; "
             f"held for a person: {', '.join(held) or 'none'}; not started: {', '.join(waiting) or 'none'}\n\n"
+            + (f"Findings of gates it is to act on, still open:\n{found}\n\n" if (found := self._open(failed)) else "")
             + (f"Its latest events, oldest first, tool calls aside:\n{history}\n\n" if history else "")
             + (f"Its worker's latest report:\n{report}\n\n" if report else "")
             + f"Notes the coordinator gave it before, oldest first; it sees only the newest:\n{notes}\n\n"
@@ -1348,7 +1515,8 @@ class RunEngine:
         session = f"{self.run_id}-coordinator-decide-{uuid.uuid4().hex[:8]}"
         result, new_tasks, decision = self._ask(asked, session, {"action": "retry"})
         if not result.ok:
-            state["status"] = "failed"
+            if self.failures.get(failed.id):  # else nothing failed: a loop that isn't converging goes on as its gate asked
+                state["status"] = "failed"
             self.store.activity.emit("decision_failed", role="coordinator", task=failed.id, detail=result.error)
             self._persist(state)
             return state

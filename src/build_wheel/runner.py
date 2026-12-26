@@ -500,13 +500,20 @@ def prompt_for(
             )
             proof = ',"asks":{"U1":{"met":true,"evidence":"what you checked and found"}}'
         task_instruction += (
-            "\nEnd with exactly one gate decision on its own line; without one the task fails. If the work stands"
+            "\nList every fault you find at once, one entry each under findings, in either decision:\n"
+            '{"task":"task-id","status":"blocking","fault":"what is wrong, where, and what a good version looks like"}\n'
+            "- status: blocking only if you would refuse the work for this fault alone, because it makes the work wrong, misleading or unusable, "
+            "breaks a rule of the user or misses a requirement in substance. Anything else, such as finish, wording or a small misalignment, is minor. "
+            "Only a blocking fault sends work back; a minor one is mended when its task next runs, and the work passes with it.\n"
+            f"- task: the one to act on it, of {list(task.gate.may_rerun_from)}, or \"next\" for something minor that the work waiting for this gate must heed. "
+            "That task sees the fault word for word, so give it what it needs and nothing more.\n"
+            "\nEnd with exactly one gate decision on its own line; without one the task fails. If nothing blocking is left"
             + (", with an entry under asks for every item above; a pass is refused unless each is met" if proof else "")
-            + f':\n{PASS_PREFIX}{{"reason":"why the work stands"{proof}}}\n'
-            "If the work so far must be redone, name one of "
+            + f':\n{PASS_PREFIX}{{"reason":"why the work stands","findings":[]{proof}}}\n'
+            "If something blocking is, name the task to go back to, one of "
             f"{list(task.gate.may_rerun_from)}. That task runs again, and so does every task after it that its new result reaches:\n"
-            f'{RERUN_PREFIX}{{"from":"task-id","reason":"why the work must be redone","note":"what that task is told"}}\n'
-            "A compartmented task you name sees only the note, so give it what it needs and nothing more. "
+            f'{RERUN_PREFIX}{{"from":"task-id","reason":"why the work must be redone","findings":[],"note":"what else that task must know, such as what to leave alone"}}\n'
+            "A compartmented task you name sees only the note and its findings, not your reason. "
             "Compartmented tasks after it hear only that work they depend on was redone.\n"
             + ("A person approves the rerun before it takes effect.\n" if task.gate.approve == "human" else "")
         )

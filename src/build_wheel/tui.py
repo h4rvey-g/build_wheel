@@ -58,6 +58,7 @@ EVENTS = {
     "review_round": ("✎", "magenta", "{role} reviewed {task}, {detail}"),
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
+    "not_converging": ("∞", "yellow", "{task} is going round: {detail}"),
     "task_kept": ("=", "green", "{task} not run again: {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
     "decision_requested": ("→", "magenta", "coordinator assessing {task}"),
@@ -122,6 +123,7 @@ class RunView:
     stop_requested: bool = False
     iteration: int = 1
     proposal: dict | None = None  # a rerun waiting for a person
+    faults: list[dict] = field(default_factory=list)  # what gates found wrong, as state.json keeps it
     asked: dict[str, dict] = field(default_factory=dict)  # task id -> the coordinator session that asked the person about it
 
 
@@ -218,6 +220,7 @@ def load_view(root: Path, now: float | None = None, log: EventLog | None = None)
         status = "runner exited"
     view = RunView(root, now or time.time(), status, events=events, unreadable=log.unreadable, unread=_unread(root), started_at=state.get("started_at"))
     view.stop_requested = store.stop_requested()
+    view.faults = state.get("findings", [])
     view.iteration, view.proposal, view.asked = state.get("iteration", 1), state.get("proposal"), state.get("asked", {})
     try:
         view.plan = load_plan(plan_path(root))
@@ -601,6 +604,11 @@ def render_task(view: RunView, task_id: str) -> Text:
     text.append(f"\n{_worker(item)} · {_runtime_line(view, item.task.role)}", "dim")
     outputs = _outputs(view, item) if item.starts else None
     text.append_text(_result(view, item, outputs))
+    if faults := [fault for fault in view.faults if fault["status"] in ("blocking", "minor") and task_id in (fault["gate"], fault["task"])]:
+        text.append("\n\nOpen findings", "bold")
+        for fault in faults:
+            text.append(f"\n{fault['id']} {fault['status']}", "red" if fault["status"] == "blocking" else "yellow")
+            text.append(f" · {fault['gate']} → {fault['task'] or 'the work'}: {fault['fault']}")
     text.append("\n\nPlan", "bold")
     statuses = {other.task.id: other.status for other in view.tasks}
     waits, takes = Text(), []  # tasks it only waits for share a line; each one it takes files from has its own

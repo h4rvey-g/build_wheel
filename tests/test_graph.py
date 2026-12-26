@@ -1,4 +1,6 @@
 import json
+import re
+import shutil
 import tempfile
 import threading
 import time
@@ -491,14 +493,19 @@ class ScriptedRunner(FakeRunner):
         self.delays = delays or {}
         self.active = self.most = 0
         self.lock = threading.Lock()
+        self.settles = True  # answers the turn on a gate's earlier findings by itself, else from the queue
+        self.decided = {}  # gate -> its last answer
 
     def run(self, request, role, project_root, runtime_dir):
+        if LEDGER in request.prompt and self.settles:
+            return AgentResult(0, settled(self.decided[request.task.id], request.prompt), "")  # as before, with its earlier findings settled
         with self.lock:
             self.requests.append(request)
             self.active += 1
             self.most = max(self.most, self.active)
             queue = self.outputs.get((request.task.id, request.role_name)) or self.outputs.get(request.task.id)
             output = queue.pop(0) if queue else ""
+            self.decided[request.task.id] = output
         time.sleep(self.delays.get(request.task.id, 0.01))
         with self.lock:
             self.active -= 1
@@ -517,6 +524,18 @@ def study_plan(tasks: list[dict]) -> Plan:
 
 VERDICT = 'BUILD_WHEEL_REVIEW {"verdict":"%s","notes":"%s"}'
 PASS = 'BUILD_WHEEL_PASS {"reason":"novel"}'
+
+
+LEDGER = "These are the findings you made on this work in earlier rounds"
+
+
+def settled(decision: str, prompt: str) -> str:
+    """The same gate decision, with every open finding in `prompt` fixed in a pass and still blocking in a rerun."""
+    *others, line = decision.splitlines()
+    prefix, _, value = line.partition(" ")
+    status = "fixed" if prefix == "BUILD_WHEEL_PASS" else "blocking"
+    earlier = dict.fromkeys(re.findall(r"^- (F[0-9]+) [(](?:blocking|minor)", prompt, re.M), status)
+    return "\n".join([*others, f"{prefix} {json.dumps({**json.loads(value), 'earlier': earlier})}"])
 
 
 def proven(count: int, **missing) -> str:
@@ -1405,6 +1424,170 @@ class RuleTests(unittest.TestCase):
             self.assertEqual(RunEngine(root, self.plan([self.DRAW, self.CHECK, self.FINAL]), runner, "run1").run()["status"], "completed")
             self.assertIn("task_superseded", [event["event"] for event in read_events(root)])
         self.assertEqual([item.task.id for item in runner.requests if item.role_name != "coordinator"], ["draw", "check", "final", "final"])
+
+
+def verdict(back: str | None = None, *findings: tuple, earlier: dict | None = None, **fields) -> str:
+    """A gate's decision: a rerun from `back`, or a pass, with (task, status, fault[, extra fields]) findings."""
+    listed = [{"task": task, "status": status, "fault": fault, **(extra[0] if extra else {})} for task, status, fault, *extra in findings]
+    value = {"reason": "why", "findings": listed, **({"earlier": earlier} if earlier is not None else {}), **fields}
+    return f"BUILD_WHEEL_RERUN {json.dumps({'from': back, **value})}" if back else f"BUILD_WHEEL_PASS {json.dumps(value)}"
+
+
+class FindingTests(unittest.TestCase):
+    """A gate remembers what it found, sends work back only for what blocks, and gets help when its loop doesn't converge."""
+
+    TASKS = [
+        {"id": "design", "role": "stats", "prompt": "design", "outputs": {"design.md": "text"}},
+        {"id": "draw", "role": "lab", "prompt": "draw", "depends_on": ["design"], "inputs": {"design": ["design.md"]}, "outputs": {"fig.txt": "text"}},
+        {"id": "audit", "role": "judge", "prompt": "audit", "depends_on": ["draw"], "inputs": {"draw": ["fig.txt"]}, "gate": {"may_rerun_from": ["design", "draw"], "approve": "auto"}},
+        {"id": "write", "role": "author", "prompt": "write", "depends_on": ["audit"], "inputs": {"draw": ["fig.txt"]}, "outputs": {"paper.md": "text"}},
+        {"id": "final", "role": "qa", "prompt": "verify", "depends_on": ["design", "draw", "audit", "write"], "gate": {"may_rerun_from": ["draw", "write"], "approve": "auto"}},
+    ]
+
+    def run_it(self, root, audits, finals=(), coordinator=(), approve="auto"):
+        data = compartment_plan([]).to_dict()
+        for name in ("judge", "author"):
+            data["roles"][name] = {"prompt": name, "permissions": {}}
+        data["tasks"] = [{**task, "gate": {**task["gate"], "approve": approve}} if task["id"] == "audit" else task for task in self.TASKS]
+
+        class Delivering(ScriptedRunner):
+            def run(inner, request, role, project_root, runtime_dir):
+                for name in request.task.outputs:
+                    path = project_root / out_dir(request.role_name, request.task.id) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(f"run {len(inner.requests)}")
+                return super().run(request, role, project_root, runtime_dir)
+
+        runner = Delivering({"audit": audits, "final": [*finals, verdict()], **{f"decide-{task}": coordinator for task in ("draw", "design")}})
+        runner.settles = False
+        self.plan = Plan.from_dict(data)
+        status = RunEngine(root, self.plan, runner, "run1").run()["status"]
+        return status, runner, RunStore(root).load(), {task["id"]: [item.prompt for item in runner.requests if item.task.id == task["id"]] for task in data["tasks"]}
+
+    def test_a_gate_judges_first_and_then_settles_its_earlier_findings_in_the_same_session(self):
+        first = verdict("draw", ("draw", "blocking", "labels off"), ("draw", "minor", "key 1 mm low"), ("design", "minor", "vague legend"), note="keep the data")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audits = [first, verdict(), verdict(earlier={"F1": "fixed", "F2": "minor", "F3": "withdrawn: it is clear"})]
+            status, runner, state, prompts = self.run_it(root, audits)
+            passed = [event["detail"] for event in read_events(root) if event["event"] == "task_completed" and event["task"] == "audit"]
+        self.assertEqual(status, "completed")
+        self.assertEqual([(item["id"], item["task"], item["status"]) for item in state["findings"]], [("F1", "draw", "fixed"), ("F2", "draw", "minor"), ("F3", "design", "withdrawn")])
+        self.assertEqual(passed, ["passed: why (1 minor finding left open)"])
+        before, look, ledger = prompts["audit"]
+        self.assertNotIn("earlier rounds", before)
+        self.assertIn("shown the findings you made before", look)
+        self.assertNotIn("labels off", look)  # its own look comes first
+        self.assertIn("- F1 (blocking) for draw: labels off\n- F2 (minor) for draw: key 1 mm low\n- F3 (minor) for design: vague legend", ledger)
+        self.assertEqual(len({item.session_id for item in runner.requests if item.task.id == "audit"}), 2)  # the ledger turn continues the second
+        again = prompts["draw"][1]
+        self.assertIn("Note with the rerun: keep the data", again)
+        self.assertIn("- F1 (blocking): labels off\n- F2 (minor): key 1 mm low", again)
+        self.assertNotIn("vague legend", again)  # another task's
+        self.assertEqual(len(prompts["design"]), 1)  # a minor fault reruns nothing
+        self.assertNotIn("key 1 mm low", prompts["write"][0])
+        self.assertIn("F2 (minor): key 1 mm low", prompts["final"][0])  # what is left stays in sight at the end
+
+    def test_what_later_work_must_heed_reaches_only_the_tasks_waiting_for_the_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, runner, state, prompts = self.run_it(Path(directory), [verdict(None, ("next", "minor", "report both estimates"))])
+        self.assertEqual((status, len(runner.requests)), ("completed", 5))
+        self.assertIn("- F1 (minor): report both estimates", prompts["write"][0])
+        self.assertNotIn("report both", prompts["design"][0] + prompts["draw"][0])
+
+    def test_a_decision_that_does_not_hold_together_gets_one_turn_to_correct_it(self):
+        found = ("draw", "blocking", "labels off")
+        for bad, why in (
+            (verdict("draw", ("draw", "minor", "1 mm")), "only a blocking finding sends work back"),
+            (verdict(None, found), "a pass leaves nothing blocking, but F1 still is"),
+            (verdict("draw", ("write", "blocking", "x")), "a finding is for one of ['design', 'draw']"),
+            (verdict("draw", ([], "blocking", "x")), "a finding is for one of"),
+            (verdict(None, ("next", "blocking", "x")), 'if minor for "next"'),
+            (verdict("draw", ("draw", "serious", "x")), 'the status "blocking" or "minor"'),
+            (verdict("draw", found, earlier={"F9": "fixed"}), "'F9' is not one of your earlier findings"),
+            (verdict("draw", ("draw", "blocking", "x", {"reverses": "F9", "why": "y"})), '"reverses" takes the id'),
+        ):
+            with self.subTest(why), tempfile.TemporaryDirectory() as directory:
+                status, runner, state, prompts = self.run_it(Path(directory), [bad, verdict()])
+                self.assertEqual((status, state["findings"], len(prompts["audit"])), ("completed", [], 2))
+                self.assertIn("Your decision was refused: ", prompts["audit"][1])
+                self.assertIn(why, prompts["audit"][1])
+        for earlier, why in (({}, 'say under "earlier" what became of F1'), ({"F1": "withdrawn"}, 'or "withdrawn: why"'), ({"F1": "gone"}, "F1 must be")):
+            with self.subTest(why), tempfile.TemporaryDirectory() as directory:
+                audits = [verdict("draw", found), verdict(), verdict(earlier=earlier), verdict(earlier={"F1": "fixed"})]
+                status, _, state, prompts = self.run_it(Path(directory), audits)
+                self.assertEqual((status, state["findings"][0]["status"]), ("completed", "fixed"))
+                self.assertIn(why, prompts["audit"][-1])
+
+    def test_a_loop_whose_blocking_findings_do_not_get_fewer_goes_to_the_coordinator_and_goes_on(self):
+        def rounds(*counts):
+            """Two answers a round, the look and the ledger turn, each with that many new blocking findings and the old ones fixed."""
+            made, answers = 0, []
+            for count in counts:
+                faults = [("draw", "blocking", f"fault {made + number}") for number in range(1, count + 1)]
+                earlier = {f"F{number}": "fixed" for number in range(1, made + 1)}
+                answers += [verdict("draw", *faults)] * bool(made) + [verdict("draw", *faults, earlier=earlier)]
+                made += count
+            return [*answers, verdict(), verdict(earlier={f"F{number}": "fixed" for number in range(1, made + 1)})]
+
+        retry = 'BUILD_WHEEL_DECISION {"action":"retry","note":"use one layout"}'
+        for counts, asked in (((3, 2, 1), 0), ((3, 1, 2), 0), ((3, 1, 2, 1), 1), ((1, 1, 1), 1), ((1, 1, 1, 1, 1), 1), ((1, 1, 1, 1, 1, 1), 2)):
+            with self.subTest(counts), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                status, runner, state, prompts = self.run_it(root, rounds(*counts), coordinator=[retry] * asked)
+                briefs = [item.prompt for item in runner.requests if item.task.id == "decide-draw"]
+                self.assertEqual((status, len(briefs), len(prompts["draw"])), ("completed", asked, len(counts) + 1))
+                self.assertEqual(sum(event["event"] == "not_converging" for event in read_events(root)), asked)
+                self.assertEqual([item["blocking"] for item in state["iterations"]], list(counts))
+                if asked:
+                    self.assertIn("no reason to stop the run", briefs[0])
+                    self.assertIn("Findings of gates it is to act on, still open:\n- F", briefs[0])
+                    self.assertEqual(sum("use one layout" in prompt for prompt in prompts["draw"]), asked)
+
+    def test_asking_for_the_opposite_of_an_earlier_finding_needs_a_reason_and_goes_to_the_coordinator(self):
+        flip = ("draw", "blocking", "caps on whiskers", {"reverses": "F1", "why": "no other panel has them"})
+        audits = [verdict("draw", ("draw", "blocking", "add caps")), verdict("draw", flip[:3]), verdict("draw", flip), verdict(), verdict(earlier={"F2": "fixed"})]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broken = AgentResult(1, "", "provider down")
+            with mock.patch.object(RunEngine, "_consult", return_value=broken):  # no answer: the rerun the gate asked for goes on
+                status, _, state, prompts = self.run_it(root, audits)
+            events = [event for event in read_events(root) if event["event"] in ("not_converging", "decision_failed")]
+        self.assertEqual((status, len(prompts["draw"])), ("completed", 3))
+        self.assertEqual((state["findings"][0]["status"], state["findings"][0]["why"]), ("withdrawn", "reversed by F2: no other panel has them"))
+        self.assertEqual([event["event"] for event in events], ["not_converging", "decision_failed"])
+        self.assertIn("F2 (caps on whiskers) reverses F1 (add caps)", events[0]["detail"])
+        self.assertNotIn("F1", prompts["draw"][2])
+
+    def test_a_person_keeping_the_results_withdraws_what_blocked_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, _, state, _ = self.run_it(root, [verdict("draw", ("draw", "blocking", "labels off"))], approve="human")
+            self.assertEqual((status, state["findings"][0]["status"]), ("blocked", "blocking"))
+            RunStore(root).decide("reject")
+            runner = ScriptedRunner({"final": [verdict()]})
+            engine = RunEngine(root, self.plan, runner, "run1")
+            with mock.patch.object(engine, "_undelivered", return_value=None):
+                self.assertEqual(engine.run()["status"], "completed")
+            self.assertEqual(RunStore(root).load()["findings"][0]["why"], "the user kept the results")
+
+    def test_blocking_findings_end_the_reuse_of_a_gates_pass_and_of_the_task_they_name(self):
+        """The final gate sends work back for a fault in the paper too; the paper's inputs stay the same, yet it runs."""
+        finals = [verdict("draw", ("draw", "blocking", "wrong n"), ("write", "blocking", "wrong title")), verdict(), verdict(earlier={"F1": "fixed", "F2": "fixed"})]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(RunEngine, "_basis", return_value="same"):
+            status, _, state, prompts = self.run_it(Path(directory), [verdict()], finals=finals)
+            engine = RunEngine(Path(directory), self.plan, FakeRunner(), "run1")
+            engine._state()
+            with mock.patch.object(engine, "_aside", return_value=Path(directory)), mock.patch.object(engine, "_delivery", return_value={}):
+                engine.done["audit"], engine.iterations = {"time": time.time(), "basis": "same", "outputs": {}}, []
+                shutil.rmtree(Path(directory) / out_dir("judge", "audit"))
+                engine.findings = []
+                self.assertTrue(engine._unchanged(engine.tasks["audit"]))
+                engine.findings = [{"id": "F1", "gate": "audit", "task": "draw", "status": "blocking", "fault": "x"}]
+                self.assertFalse(engine._unchanged(engine.tasks["audit"]))
+        self.assertEqual((status, len(prompts["draw"]), len(prompts["write"])), ("completed", 2, 2))
+        self.assertIn("- F2 (blocking): wrong title", prompts["write"][1])
+        self.assertNotIn("wrong n", prompts["write"][1])
 
 
 class ReuseTests(unittest.TestCase):

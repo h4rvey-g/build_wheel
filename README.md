@@ -507,7 +507,7 @@ limits. The rest is optional and composes freely:
   same as in its last finished run, byte for byte, and no upstream task of its own
   role or with write access to a path it reads has run since. Core tasks, the
   final gate and tasks without declared inputs always run again. If the task the
-  work goes back to is a compartment, it sees only the gate's `note`, not which gate objected or why;
+  work goes back to is a compartment, it sees only its findings and the gate's `note`, not which gate objected or why;
   compartments after it hear only that work they depend on was redone, and a
   task that hadn't run yet starts as usual. With
   `"approve": "human"` (the default) the run waits for `approve` or `reject`;
@@ -515,6 +515,37 @@ limits. The rest is optional and composes freely:
   bias the result, such as after an analysis protocol is locked. `check`
   requires one gate that depends on every other task, normally the final QA,
   so the run completes only after that gate's `BUILD_WHEEL_PASS`.
+
+### Findings
+
+A gate lists each fault it finds with the task to act on it and a status:
+
+- `blocking`: it would refuse the work for this fault alone. Only these send work
+  back, and a pass can't leave one open.
+- `minor`: the work passes with it. The task gets it whenever it next runs, but
+  nothing reruns for it. Addressed to `next`, it reaches the tasks that depend
+  directly on the gate, such as what a write-up must mention.
+
+Only the task a finding names sees it, besides core roles. The runtime numbers
+findings `F1`, `F2` and so on, and keeps them in `state.json` under `findings`;
+the TUI shows open ones with their task and gate, and the final gate gets
+everything other gates left open.
+
+A gate that judges again first decides without its earlier findings, so they
+don't steer its look at the work. The same session is then shown all of them and
+must say what became of each: `fixed`, still `blocking` or `minor`, or
+`withdrawn` with a reason. To ask for the opposite of an earlier finding it must
+name that finding and say why it was wrong. A decision that doesn't add up gets
+one turn to correct it, then the attempt fails.
+
+Rounds have no limit. When two reruns in a row bring no fewer blocking findings than
+the best round before them, or a gate reverses itself, Activity shows that the
+gate `is going round`, and the coordinator is asked to change the approach
+before the next attempt: the task's definition, a disputed criterion, or an
+upstream task. The count then starts anew. Gates with `"approve": "human"` skip
+this, since you see every round.
+
+Reviews inside a task (`review`) keep their notes and session as before.
 
 Split work by knowledge, never by process step. A chain of steps lets each
 role see its neighbours' inputs and outputs, and a few links reveal the whole.

@@ -323,6 +323,21 @@ class ViewTests(unittest.TestCase):
         self.assertIn("The run failed · s to continue", attention)
         self.assertIn("coordinator stopped the run at build: no data exists", attention)  # why it ended, not the first failure
 
+    def test_open_findings_show_with_the_task_they_are_for_and_the_gate_that_made_them(self):
+        found = [
+            {"id": "F1", "gate": "report", "task": "build", "status": "fixed", "fault": "wrong n"},
+            {"id": "F2", "gate": "report", "task": "build", "status": "minor", "fault": "key 1 mm low"},
+            {"id": "F3", "gate": "report", "task": None, "status": "blocking", "fault": "redo"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_project(root, state={"status": "running", "run_id": "r1", "findings": found})
+            view = load_view(root)
+            build, gate, other = (render_task(view, task).plain for task in ("build", "report", "review"))
+        self.assertIn("Open findings\nF2 minor · report → build: key 1 mm low\n\nPlan", build)
+        self.assertIn("F2 minor · report → build: key 1 mm low\nF3 blocking · report → the work: redo\n", gate)
+        self.assertNotIn("Open findings", other)
+
     def test_the_plan_check_leads_with_problems_and_ends_with_notes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
