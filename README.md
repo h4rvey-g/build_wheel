@@ -226,6 +226,13 @@ response, redirects and rejected instructions, or read
 `.build_wheel/activity.jsonl`. Commands and replies are logged; keep
 credentials out of them. Sending a command never starts or resumes a run.
 
+Whatever in a command holds beyond one attempt, such as how to write or what to
+leave out, the coordinator makes a rule for the roles it concerns. A rule quotes
+your words exactly, stands in those roles' system prompts from their next start,
+and survives reruns and restarts; Activity shows it as `your rule from now on`.
+Finished work isn't redone at once: the final gate checks every command you gave,
+except plain questions, and sends back work that misses one.
+
 The coordinator can add or change tasks, guide pending work, stop new starts,
 or redirect a running task. For each redirect it chooses whether to let the
 current CLI call finish (`after`) or stop that task's process group, including
@@ -245,8 +252,8 @@ from an older worker prompt goes to the coordinator for a decision, not
 straight to you. The coordinator checks existing resources and permissions,
 and sees what the task's out folder actually holds, then can resolve the
 problem and retry with guidance, schedule a prerequisite, change the task
-itself (see below), reopen a completed task upstream so it and everything after
-it run again, request a specific human action, or stop the run. Ordinary
+itself (see below), reopen a completed task upstream so it and the work its new
+result reaches run again, request a specific human action, or stop the run. Ordinary
 failures take the same route. Without a coordinator the run fails on escalation. Three failed
 or escalated attempts stop the run; `start` gives it fresh attempts.
 
@@ -267,12 +274,12 @@ rewrite a changed task there, your version replaces the coordinator's.
 Each agent gets a system prompt and a task prompt. The system prompt is
 appended to the CLI's own (`--append-system-prompt` for pi and Claude Code,
 `developer_instructions` for Codex) and holds what is fixed for the role: the
-runtime's rules, the role prompt, the marker lines it may use, and the rule
+runtime's rules, the role prompt, your rules for it, the marker lines it may use, and the rule
 that the plan outranks the agent's own configuration. The task prompt holds
 the current task, marked `From the approved plan`, `Added by the
 coordinator` or `Changed by the coordinator`, the coordinator's guidance, the inbox, and the task's paths.
 Your live commands go to the coordinator as your instructions. Workers get
-the plan and your answers to a blocked task as your instructions; where an
+the plan, your rules and your answers to a blocked task as your instructions; where an
 answer conflicts with the plan, your answer wins. Guidance,
 messages, reports and review notes from agents inform the work but never
 override the plan.
@@ -424,6 +431,32 @@ done run in parallel, with no limit unless `runtime.parallel` sets one; tasks th
 common project path take turns. A message is sure to be read only by a task
 that depends on the sender's task.
 
+## Your rules
+
+`project.rules` in the plan holds your lasting instructions, in your words:
+
+```json
+"project": {
+  "brief": "...",
+  "acceptance": ["..."],
+  "rules": [{"text": "Do not correct for multiple testing within a round.", "roles": ["analyst", "writer"]}]
+}
+```
+
+The runtime puts each rule in the system prompt of the roles it names, or of
+every role without `roles`, for the whole run. Whoever reviews those roles' work or
+may send it back is told too, so no reviewer asks for what you ruled out; core
+roles see all rules. Rules outrank task prompts, guidance and review notes, and
+the later of two conflicting ones wins.
+
+The gate after all other work gets everything you asked for as a numbered list:
+the original request, the audit's coverage rows, your clarifications and
+approved changes, the rules, your live commands and your replies. Its
+`BUILD_WHEEL_PASS` must show each item met, with evidence. A pass that leaves one
+out is refused: the gate gets one more turn, then the attempt fails. If you give
+a command while it runs, it judges again. This needs a core role, normally `qa`;
+`check` warns otherwise. The evidence is still a model's own judgment.
+
 ## Task options
 
 A task needs an `id` and a `prompt`. Write a compartment's prompt as local
@@ -464,11 +497,17 @@ limits. The rest is optional and composes freely:
   this one wait for the pass.
 - `gate`: the task ends with `BUILD_WHEEL_PASS` or `BUILD_WHEEL_RERUN`; with
   neither, both, or a target it may not rerun, the task fails instead of
-  letting the work through. It may send the work back to an upstream task. That task and
-  everything after it run again as the next iteration; superseded outputs are
-  moved to `out/<task>.before-iteration-<n>` (a retry within an iteration
-  keeps its earlier attempt's work). If the task the work goes back to is a
-  compartment, it sees only the gate's `note`, not which gate objected or why;
+  letting the work through. It may send the work back to an upstream task. That task
+  runs again as the next iteration, and so does everything after it that its new
+  result reaches; superseded outputs are moved to
+  `out/<task>.before-iteration-<n>`, and the task starts from a copy of them, so it
+  corrects its work instead of starting over (a gate that only judges the redone
+  work starts afresh). A compartment keeps its earlier result, shown as `not run
+  again`, when its definition, rules, messages and declared inputs are all the
+  same as in its last finished run, byte for byte, and no upstream task of its own
+  role or with write access to a path it reads has run since. Core tasks, the
+  final gate and tasks without declared inputs always run again. If the task the
+  work goes back to is a compartment, it sees only the gate's `note`, not which gate objected or why;
   compartments after it hear only that work they depend on was redone, and a
   task that hadn't run yet starts as usual. With
   `"approve": "human"` (the default) the run waits for `approve` or `reject`;

@@ -181,7 +181,11 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     # The run completes once no task is pending and a gate completes only on BUILD_WHEEL_PASS, so a gate after all
     # other work is what stops a failing final verdict from completing the run. Tasks added at run time join its dependencies.
     everything = {task.id for task in plan.tasks}
-    if plan.tasks and not any(task.gate and before[task.id] >= everything - {task.id} for task in plan.tasks):
+    finals = [task for task in plan.tasks if task.gate and before[task.id] >= everything - {task.id}]
+    outside = [task.id for task in finals if task.role and not is_core(plan.roles[task.role])]
+    if outside:
+        findings.append(("warning", f"{', '.join(outside)} has the final verdict but no core role, so it isn't given the user's requirements to check one by one"))
+    if plan.tasks and not finals:
         findings.append(
             ("error", "no gate comes after all other tasks, so the run completes even when the final QA fails; give the final QA task a gate and make it depend on all other work")
         )

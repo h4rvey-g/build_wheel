@@ -327,9 +327,14 @@ class ViewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_project(root)
+            path = root / ".build_wheel/plan.json"
+            plan = json.loads(path.read_text())
+            plan["project"]["rules"] = [{"text": "No Holm correction", "roles": ["qa"]}, {"text": "Write in English"}]
+            path.write_text(json.dumps(plan))
             broken = render_project(load_view(root)).plain
             pass_audit(root, "report")
             clean = render_project(load_view(root)).plain
+        self.assertIn("Your rules (2)\n 1. No Holm correction  for qa\n 2. Write in English  for every role\n", clean)  # part of what the user approves
         self.assertLess(broken.index("✗ "), broken.index("⚠ "))
         self.assertLess(broken.index("⚠ "), broken.index("Brief"))
         self.assertLess(clean.index("notes to confirm"), clean.index("Brief"))

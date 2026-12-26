@@ -173,6 +173,20 @@ def run_audit(root: Path, plan: Plan) -> None:
     temporary.replace(latest)
 
 
+def user_asks(root: Path, audit_id: str | None) -> tuple[str, ...]:
+    """What the user asked for before the run, one item each, from the snapshots of the approved audit, which later edits don't change."""
+    if not audit_id:
+        return ()
+    folder = root / PLAN_DIR / "plan-history" / audit_id
+    requirements, audit = (json.loads((folder / name).read_text()) for name in (REQUIREMENTS, AUDIT))
+    return (
+        f"The original request, in full: {requirements['original_prompt']}",
+        *(f"Part of that request, as the plan audit split it: {row['requirement']}" for row in audit["coverage"]),
+        *(f"Asked {item['question']!r}, the user answered: {item['answer']}" for item in requirements.get("clarifications", [])),
+        *(f"The user then changed the request: {text}" for text in requirements.get("approved_changes", [])),
+    )
+
+
 def load_audit(root: Path, plan: Plan) -> dict:
     requirements = _requirements(root)
     path = root / PLAN_DIR / AUDIT
@@ -184,8 +198,11 @@ def load_audit(root: Path, plan: Plan) -> dict:
         audit_id = record.get("audit_id") if isinstance(record, dict) else None
         if not _text(audit_id) or uuid.UUID(audit_id).hex != audit_id:
             raise ValueError("invalid audit id")
-        if (path.parent / "plan-history" / audit_id / AUDIT).read_bytes() != raw:
+        history = path.parent / "plan-history" / audit_id
+        if (history / AUDIT).read_bytes() != raw:
             raise ValueError("verdict doesn't match the archived audit")
+        if hashlib.sha256((history / REQUIREMENTS).read_bytes()).hexdigest() != record.get("requirements_sha256"):
+            raise ValueError("requirements don't match the archived ones")  # the final gate reads those
     except (OSError, ValueError) as exc:
         raise PlanError(f"invalid {AUDIT}; run build-wheel check") from exc
     if any(record.get(key) != value for key, value in _fingerprints(plan, requirements).items()):

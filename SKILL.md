@@ -60,6 +60,8 @@ the questions to the user are only about what the secret contains.
    `runtime.tiers.dirty.model` for the default CLI. Project roles can use
    `runtime.overrides.<role>.model`, their tier (pi only), or an explicit
    shared `runtime.model`. Thinking levels are optional.
+   Put every lasting instruction of the user in `project.rules`, as described
+   under Rules.
 4. Save the original request separately from the draft and run the independent
    audit under **Before approval**. This starts the auditor, not the project's
    workers. Tell the user the auditor will see both files.
@@ -154,13 +156,45 @@ Optional fields:
   several roles' work bridges their compartments; prefer a core reviewer there.
 - `gate: {"may_rerun_from": ["<upstream task>"], "approve": "human" | "auto"}`:
   the task must end with `BUILD_WHEEL_PASS` or `BUILD_WHEEL_RERUN`, or it fails.
-  It may send the work back, rerunning that task and everything after
-  it. Only that task sees the gate's `note`; compartments after it hear only
-  that work they depend on was redone. Keep `human`
+  It may send the work back, rerunning that task and everything after it that
+  the new result reaches: a compartment whose declared inputs came out the same
+  keeps its result. So split outputs by who needs them, and declare every input
+  a task uses. Only the task sent back sees the gate's `note`; compartments after
+  it hear only that work they depend on was redone. A rerun starts from a copy
+  of the task's earlier outputs. Keep `human`
   (the default) wherever a rerun could bias results, for example once an
   analysis plan is locked or results are seen. Give the final QA task a gate
   and make it depend on all other work: `check` refuses a plan without one,
   because otherwise a failing QA verdict still completes the run.
+
+## Rules
+
+A role knows only what its prompts say, so an instruction left in
+`requirements.json` or the brief never reaches the one who must follow it. Put
+each instruction that shapes how work is done, or rules something out, in
+`project.rules`:
+
+```json
+"rules": [
+  {"text": "Do not correct for multiple testing within a round.", "roles": ["analyst", "writer"]},
+  {"text": "Write like earlier papers of this kind; no defensive hedging.", "roles": ["writer"]}
+]
+```
+
+- `text` is the user's own words, not your summary. Quote only the part those
+  roles may know.
+- `roles` lists everyone whose work it shapes; leave it out only for a rule every
+  role may know. Whoever reviews their work or may send it back is told too, and
+  core roles see every rule.
+- Rules stand in the system prompt for the whole run and outrank task prompts,
+  guidance and review notes. A live command can add more during the run.
+- What the user ruled out needs a rule most: a plan that merely doesn't mention
+  it stops no one from adding it.
+
+The gate after all other work is given the original request, the audit's
+coverage, the clarifications, approved changes, rules and live commands, and its
+pass counts only with evidence for each. Give that task to a core role, such as
+`qa`.
 
 ## Splitting work
 
@@ -319,7 +353,9 @@ rerun a gate proposed, and `attach` or `reply` to answer a blocked task.
 During a run, the user can press `c` or use `build-wheel steer . "instruction"`
 to direct the coordinator without waiting for a blocker. It can change the
 workflow or redirect a task after the current CLI call or by interrupting its
-tools. Project Activity shows the command and response. Keep secrets out.
+tools. The lasting parts of a command become rules for the roles they concern,
+in the user's words, and the final gate checks every command. Project Activity
+shows the command and response. Keep secrets out.
 
 ## Completion
 

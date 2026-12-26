@@ -112,6 +112,18 @@ class PlanTests(unittest.TestCase):
         self.assertIn("field reviews work of integrator, lab, so it sees more than one compartment", messages)
         self.assertIn("reach only core roles: measure/m.csv", messages)
 
+    def test_check_warns_when_the_final_verdict_lies_outside_the_core(self):
+        data = template_plan()
+        data["roles"]["judge"] = {"prompt": "judge", "permissions": {}}
+        data["tasks"] = [
+            {"id": "work", "role": "integrator", "prompt": "work"},
+            {"id": "final", "role": "judge", "prompt": "judge", "depends_on": ["work"], "gate": {"may_rerun_from": ["work"]}},
+        ]
+        for role, warned in (("judge", True), ("qa", False)):
+            data["tasks"][1]["role"] = role
+            messages = [message for level, message in check_plan(Plan.from_dict(data), Path("/nonexistent")) if level == "warning"]
+            self.assertEqual(any("isn't given the user's requirements" in message for message in messages), warned)
+
     def test_check_finds_template_dead_edges_shared_writes_and_secret_readers(self):
         data = template_plan()
         errors = [message for level, message in check_plan(Plan.from_dict(data), Path(".")) if level == "error"]

@@ -231,6 +231,26 @@ class Task:
         }
 
 
+@dataclass(frozen=True)
+class Rule:
+    """An instruction of the user that holds for the whole run, in the user's own words."""
+
+    text: str
+    roles: tuple[str, ...] = ()  # the roles it is for; empty: every role
+
+    @classmethod
+    def from_dict(cls, value: Any, roles: Iterable[str]) -> "Rule":
+        if not isinstance(value, dict) or not isinstance(value.get("text"), str) or not value["text"].strip():
+            raise PlanError("each rule needs the user's words in `text`")
+        names = string_list(value.get("roles", []), "rule roles")
+        if unknown := set(names) - set(roles):
+            raise PlanError(f"rule {value['text']!r} is for unknown roles: {sorted(unknown)}")
+        return cls(value["text"].strip(), names)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"text": self.text, **({"roles": list(self.roles)} if self.roles else {})}
+
+
 CHANGEABLE = ("prompt", "depends_on", "inputs", "outputs", "may_rerun_from")
 
 
@@ -359,6 +379,7 @@ class Plan:
     parallel: int | None = None  # most tasks at once; None: as many as the roles' instances and write paths allow
     version: int = 1
     tiers: dict[str, dict[str, str]] = field(default_factory=dict)
+    rules: tuple[Rule, ...] = ()
 
     def tier_for(self, role: str) -> str | None:
         """A worker's explicit model or non-pi CLI supersedes its tier."""
@@ -416,6 +437,10 @@ class Plan:
         if not isinstance(raw_roles, dict) or not raw_roles:
             raise PlanError("roles must be a non-empty object")
         roles = {path_name(name, "role name"): Role.from_dict(role) for name, role in raw_roles.items()}
+        raw_rules = project.get("rules", [])
+        if not isinstance(raw_rules, list):
+            raise PlanError("project.rules must be a list")
+        rules = tuple(Rule.from_dict(rule, roles) for rule in raw_rules)
         unknown_overrides = set(role_runtime) - set(roles)
         if unknown_overrides:
             raise PlanError(f"runtime overrides use unknown roles: {sorted(unknown_overrides)}")
@@ -466,12 +491,17 @@ class Plan:
             tasks=tasks,
             parallel=parallel,
             tiers=tiers,
+            rules=rules,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
-            "project": {"brief": self.brief, "acceptance": list(self.acceptance)},
+            "project": {
+                "brief": self.brief,
+                "acceptance": list(self.acceptance),
+                **({"rules": [rule.to_dict() for rule in self.rules]} if self.rules else {}),
+            },
             "runtime": {
                 "cli": self.default_cli,
                 "model": self.default_model,

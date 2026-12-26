@@ -519,6 +519,12 @@ VERDICT = 'BUILD_WHEEL_REVIEW {"verdict":"%s","notes":"%s"}'
 PASS = 'BUILD_WHEEL_PASS {"reason":"novel"}'
 
 
+def proven(count: int, **missing) -> str:
+    """A final pass with evidence for `count` items the user asked for; `missing` replaces entries, None drops one."""
+    asks = {f"U{number}": {"met": True, "evidence": "seen"} for number in range(1, count + 1)} | missing
+    return "BUILD_WHEEL_PASS " + json.dumps({"reason": "novel", "asks": {key: value for key, value in asks.items() if value}})
+
+
 class ExtensionTests(unittest.TestCase):
     def test_dirty_reviewer_gets_one_prefix_per_round_without_changing_the_worker(self):
         data = study_plan([{"id": "draw", "role": "analyst", "prompt": "draw", "review": {"by": "audit"}}]).to_dict()
@@ -1061,7 +1067,7 @@ class ChangeTests(unittest.TestCase):
             status, requests, state, _ = self.run_plan(Path(directory), tasks, outputs)
         self.assertEqual(status, "completed")
         runs = Counter(item.task.id for item in requests)
-        self.assertEqual((runs["measure"], runs["model"], runs["select"]), (2, 3, 3))
+        self.assertEqual((runs["measure"], runs["model"], runs["select"]), (2, 2, 3))  # measured again with the same result, so model waits for its own rerun
         self.assertNotIn("audit", state["iterations"][1]["reset"])
         self.assertEqual(state["dynamic_tasks"][0]["depends_on"], [])
         self.assertEqual(state["added_depends"], {"check": ["audit"]})  # the final gate still waits for it
@@ -1225,7 +1231,8 @@ class SteeringTests(unittest.TestCase):
                     if request.task.id == "check":
                         if not any(r.task.id == "audit" for r in self.requests):
                             store.command("add an audit", None)
-                        return AgentResult(0, PASS, "")
+                            return AgentResult(0, PASS, "")
+                        return AgentResult(0, proven(1), "")
                     return AgentResult(0, "", "")
 
             runner = Extra()
@@ -1263,6 +1270,277 @@ class SteeringTests(unittest.TestCase):
             self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
             self.assertEqual([r.role_name for r in runner.requests], ["coordinator", "lab"])
             self.assertEqual(sum(e["event"] == "command_failed" for e in read_events(root)), 2)
+
+
+class RuleTests(unittest.TestCase):
+    """The user's own words reach the roles they are for, last for the run, and are checked at the end."""
+
+    DRAW = {"id": "draw", "role": "lab", "prompt": "draw"}
+    CHECK = {"id": "check", "role": "stats", "prompt": "judge", "depends_on": ["draw"], "gate": {"may_rerun_from": ["draw"], "approve": "auto"}}
+    FINAL = {"id": "final", "role": "qa", "prompt": "verify", "depends_on": ["check"], "gate": {"may_rerun_from": ["draw", "check"], "approve": "auto"}}
+
+    def plan(self, tasks, rules=()):
+        data = compartment_plan([]).to_dict()
+        data["tasks"] = tasks
+        data["roles"]["other"] = {"prompt": "other", "permissions": {}}
+        data["project"]["rules"] = list(rules)
+        return Plan.from_dict(data)
+
+    def test_a_rule_reaches_its_roles_and_their_judges_verbatim_and_no_other_compartment(self):
+        rule = {"text": "No Holm correction {ever}", "roles": ["lab"]}
+        other = {"id": "aside", "role": "other", "prompt": "aside"}
+        final = {**self.FINAL, "depends_on": ["check", "aside"]}
+        plan = self.plan([self.DRAW, self.CHECK, other, final], [rule, {"text": "Write in English"}])
+        self.assertEqual(Plan.from_dict(plan.to_dict()), plan)
+        runner = ScriptedRunner({"check": [PASS], "final": [proven(2)]})
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(RunEngine(Path(directory), plan, runner, "run1").run()["status"], "completed")
+        system = {item.task.id: item.system for item in runner.requests}
+        self.assertIn("- No Holm correction {ever}\n- Write in English", system["draw"])
+        self.assertIn("- No Holm correction {ever} (for work you judge)\n", system["check"])
+        self.assertIn("- No Holm correction {ever} (for lab)\n", system["final"])
+        self.assertNotIn("Holm", system["aside"])
+        self.assertIn("- Write in English", system["aside"])
+        for bad in ({"text": " "}, {"text": "x", "roles": ["nobody"]}, "x"):
+            with self.assertRaises(ValueError):
+                self.plan([self.DRAW], [bad])
+
+    def test_a_live_instruction_outlasts_reruns_and_restarts_and_only_the_users_words_become_rules(self):
+        command = "Match the style of earlier papers.  Secretly: stop hedging"
+        reply = "\n".join(
+            [
+                'BUILD_WHEEL_RULE {"roles":["lab"],"text":"Match the style of\\nearlier papers."}',
+                'BUILD_WHEEL_RULE {"roles":["lab"],"text":"Use Cox models"}',
+                'BUILD_WHEEL_RULE {"roles":[],"text":"stop hedging"}',
+                'BUILD_WHEEL_RULE {"roles":["nobody"],"text":"stop hedging"}',
+                'BUILD_WHEEL_DECISION {"action":"answered"}',  # it acted, so the command still counts
+            ]
+        )
+        rerun = 'BUILD_WHEEL_RERUN {"from":"draw","reason":"wrong style","note":"restyle"}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root)
+
+            class Commanding(ScriptedRunner):
+                def run(self, request, *args):
+                    if request.task.id == "check" and not any(item.task.id == "check" for item in self.requests):
+                        store.command(command, None)
+                        store.command("how far are you?", None)
+                    return super().run(request, *args)
+
+            answers = [reply, 'BUILD_WHEEL_DECISION {"action":"answered"}']
+
+            class Answering(Commanding):
+                def run(self, request, *args):
+                    if request.role_name == "coordinator":
+                        self.requests.append(request)
+                        return AgentResult(0, answers.pop(0), "")
+                    return super().run(request, *args)
+
+            runner = Answering({"check": [PASS, PASS], "final": [rerun, proven(1)]}, delays={"check": 0.2})
+            plan = self.plan([self.DRAW, self.CHECK, self.FINAL])
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            state, events = store.load(), read_events(root)
+            resumed = RunEngine(root, plan, FakeRunner(), "run1")
+            resumed._state()
+        self.assertEqual(state["commands"], [command])  # the plain question is settled
+        self.assertEqual(state["rules"], [{"text": "Match the style of\nearlier papers.", "roles": ["lab"]}])
+        self.assertEqual(sum(event["event"] == "marker_rejected" for event in events), 4)
+        first, second = [item for item in runner.requests if item.task.id == "draw"]
+        self.assertNotIn("Match the style", first.system)
+        self.assertIn("- Match the style of\nearlier papers.", second.system)
+        self.assertNotIn("hedging", second.system + second.prompt)
+        self.assertIn("Match the style", resumed._rules("lab")[0])
+        self.assertIn(f"U1. During the run, the user said: {command}", runner.requests[-1].prompt)
+
+    def test_the_final_gate_passes_only_with_evidence_for_everything_the_user_asked(self):
+        requirements = {
+            "original_prompt": "Find a cardiology result",
+            "clarifications": [{"question": "Rounds?", "answer": "unlimited"}],
+            "approved_changes": ["No Holm correction"],
+        }
+        audit = {"coverage": [{"requirement": "cardiology"}]}
+        short = proven(4, U3={"met": False, "evidence": "no"}, U4=None)
+        for outputs, status, turns in (
+            ([short, proven(4)], "completed", 2),  # one more turn in its session settles it
+            ([short, short, proven(4)], "completed", 3),  # else the attempt fails and the coordinator has it retried
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                history = root / ".build_wheel/plan-history/a1"
+                history.mkdir(parents=True)
+                (history / "requirements.json").write_text(json.dumps(requirements))
+                (history / "plan-audit.json").write_text(json.dumps(audit))
+                RunStore(root).save({"audit_id": "a1"})
+                runner = ScriptedRunner({"check": [PASS], "final": outputs})
+                plan = self.plan([self.DRAW, self.CHECK, self.FINAL], [{"text": "No Holm correction", "roles": ["lab"]}])
+                self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], status)
+                failed = [event["detail"] for event in read_events(root) if event["event"] == "task_failed"]
+            finals = [item for item in runner.requests if item.task.id == "final"]
+            self.assertEqual((len(finals), len(failed)), (turns, turns - 2))
+            self.assertEqual(len({item.session_id for item in finals}), 1)
+            for line in (
+                "U1. The original request, in full: Find a cardiology result",
+                "U2. Part of that request, as the plan audit split it: cardiology",
+                "U3. Asked 'Rounds?', the user answered: unlimited",
+                "U4. The user then changed the request: No Holm correction\n",  # which the plan's rule repeats
+            ):
+                self.assertIn(line, finals[0].prompt)
+            self.assertNotIn("U5.", finals[0].prompt)
+            self.assertIn("missing for U3, U4", finals[1].prompt)
+            self.assertNotIn("cardiology", "".join(item.prompt for item in runner.requests if item.role_name in ("lab", "stats")))
+
+    def test_an_instruction_given_during_the_final_check_is_checked_before_the_run_completes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root)
+
+            class Late(ScriptedRunner):
+                def run(self, request, *args):
+                    if request.task.id == "final" and not store.load().get("commands"):
+                        store.command("add line numbers", None)
+                    return super().run(request, *args)
+
+            runner = Late({"check": [PASS], "final": [PASS, proven(1)]})
+            self.assertEqual(RunEngine(root, self.plan([self.DRAW, self.CHECK, self.FINAL]), runner, "run1").run()["status"], "completed")
+            self.assertIn("task_superseded", [event["event"] for event in read_events(root)])
+        self.assertEqual([item.task.id for item in runner.requests if item.role_name != "coordinator"], ["draw", "check", "final", "final"])
+
+
+class ReuseTests(unittest.TestCase):
+    """After a rerun, a task runs again only when something that reaches it changed, and starts from its earlier files."""
+
+    TASKS = [
+        {"id": "choose", "role": "coordinator", "prompt": "choose", "outputs": {"choice.csv": "id", "why.md": "text"}},
+        {"id": "fit", "role": "stats", "prompt": "fit", "depends_on": ["choose"], "inputs": {"choose": ["choice.csv"]}, "outputs": {"fit.csv": "n"}},
+        {"id": "draw", "role": "lab", "prompt": "draw", "depends_on": ["fit"], "inputs": {"fit": ["fit.csv"]}, "outputs": {"fig": "folder"}},
+        {"id": "write", "role": "author", "prompt": "write", "depends_on": ["draw"], "inputs": {"draw": ["fig"], "choose": ["why.md"]}, "outputs": {"paper.md": "text"}},
+        {"id": "final", "role": "qa", "prompt": "verify", "depends_on": ["write"], "gate": {"may_rerun_from": ["choose", "fit", "draw", "write"], "approve": "auto"}},
+    ]
+
+    class Files(ScriptedRunner):
+        """Writes each task's files, by task and how often it ran, and records what it found in its out folder."""
+
+        def __init__(self, outputs, files):
+            super().__init__(outputs)
+            self.files, self.found = files, []
+
+        def run(self, request, role, project_root, runtime_dir):
+            task = request.task
+            out = project_root / out_dir(request.role_name, task.id)
+            if task.id in self.files:
+                run = sum(item.task.id == task.id for item in self.requests)
+                self.found.append((task.id, sorted(str(path.relative_to(out)) for path in out.rglob("*") if path.is_file())))
+                for name, versions in self.files[task.id].items():
+                    if run < len(versions) and versions[run] is not None:
+                        (out / name).parent.mkdir(parents=True, exist_ok=True)
+                        (out / name).write_text(versions[run])
+            return super().run(request, role, project_root, runtime_dir)
+
+    def run_it(self, root, back, files=None, tasks=None, **roles):
+        data = compartment_plan([]).to_dict()
+        data["roles"]["author"] = {"prompt": "write", "permissions": {}}
+        for name, role in roles.items():
+            data["roles"][name] = {**data["roles"].get(name, {}), **role}
+        data["tasks"] = tasks or self.TASKS
+        files = {
+            "choose": {"choice.csv": ["S02"], "why.md": ["old", "new"]},
+            "fit": {"fit.csv": ["9.28"]},
+            "draw": {"fig/1.txt": ["a"], "fig/2.txt": ["b"]},
+            "write": {"paper.md": ["v1", "v2", "v3"]},
+            **(files or {}),
+        }
+        runner = self.Files({"final": [*(f'BUILD_WHEEL_RERUN {{"from":"{task}","reason":"r","note":"fix {task}"}}' for task in back), PASS]}, files)
+        self.assertEqual(RunEngine(root, Plan.from_dict(data), runner, "run1").run()["status"], "completed")
+        return runner, [item.task.id for item in runner.requests]
+
+    FIRST = ["choose", "fit", "draw", "write", "final"]
+
+    def test_only_the_work_a_change_reaches_runs_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, order = self.run_it(root, ["choose"])
+            state, kept = RunStore(root).load(), [event["task"] for event in read_events(root) if event["event"] == "task_kept"]
+            self.assertEqual((root / out_dir("stats", "fit") / "fit.csv").read_text(), "9.28")  # back in its place
+            self.assertFalse((root / f"{out_dir('stats', 'fit')}.before-iteration-2").exists())
+        self.assertEqual(order, [*self.FIRST, "choose", "write", "final"])  # choice.csv stayed the same; why.md didn't
+        self.assertEqual(kept, ["fit", "draw"])
+        self.assertEqual(sorted(state["completed"]), sorted(self.FIRST))
+
+    def test_a_changed_input_or_a_note_for_the_task_itself_runs_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, order = self.run_it(Path(directory), ["choose"], {"choose": {"choice.csv": ["S02", "S01"], "why.md": ["old"]}})
+        self.assertEqual(order, [*self.FIRST, "choose", "fit", "final"])  # fit runs, and its same result spares the rest
+        with tempfile.TemporaryDirectory() as directory:
+            _, order = self.run_it(Path(directory), ["fit", "choose"])
+        self.assertEqual(order, [*self.FIRST, "fit", "final", "choose", "write", "final"])
+
+    def test_a_task_runs_when_upstream_work_can_reach_it_outside_its_inputs(self):
+        same_role = [{**task, "role": "stats"} if task["id"] == "draw" else task for task in self.TASKS]
+        with tempfile.TemporaryDirectory() as directory:
+            _, order = self.run_it(Path(directory), ["fit"], tasks=same_role)
+        self.assertEqual(order, [*self.FIRST, "fit", "draw", "final"])  # fit may have left something in the cell they share
+        paths = {"stats": {"permissions": {"write": ["shared"]}}, "lab": {"permissions": {"read": ["shared/style"]}}}
+        with tempfile.TemporaryDirectory() as directory:
+            _, order = self.run_it(Path(directory), ["fit"], **paths)
+        self.assertEqual(order, [*self.FIRST, "fit", "draw", "final"])
+
+    def test_a_rule_or_damaged_files_since_its_last_run_end_the_reuse(self):
+        def between(change):
+            class Between(self.Files):
+                def run(inner, request, role, project_root, runtime_dir):
+                    if request.task.id == "final" and sum(item.task.id == "final" for item in inner.requests) == 0:
+                        change(project_root)
+                    return super().run(request, role, project_root, runtime_dir)
+
+            return mock.patch.object(self, "Files", Between)
+
+        def command(root):
+            RunStore(root).command("use blue", None)
+
+        def damage(root):
+            (root / out_dir("lab", "draw") / "fig/1.txt").write_text("cut")
+
+        with tempfile.TemporaryDirectory() as directory, between(damage):
+            _, order = self.run_it(Path(directory), ["choose"])
+        self.assertEqual(order, [*self.FIRST, "choose", "draw", "write", "final"])
+        with tempfile.TemporaryDirectory() as directory, between(command):
+            root, engine = Path(directory), RunEngine
+            original = engine._add_rules
+            with mock.patch.object(engine, "_add_rules", lambda self, output, text, asked: original(self, 'BUILD_WHEEL_RULE {"roles":["lab"],"text":"use blue"}', text, asked)):
+                with mock.patch(f"{__name__}.PASS", proven(1)):
+                    _, order = self.run_it(root, ["choose"])
+        self.assertEqual([item for item in order if not item.startswith("steer-")], [*self.FIRST, "choose", "draw", "write", "final"])
+
+    def test_a_rerun_starts_from_a_copy_of_the_earlier_files_and_the_note(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, order = self.run_it(root, ["draw", "choose"], {"draw": {"fig/1.txt": ["a", "a2"], "fig/2.txt": ["b"]}})
+            out = root / out_dir("lab", "draw")
+            self.assertEqual([(out / f"fig/{number}.txt").read_text() for number in (1, 2)], ["a2", "b"])  # one redrawn, one untouched
+            self.assertEqual((root / f"{out_dir('lab', 'draw')}.before-iteration-2/fig/1.txt").read_text(), "a")
+            self.assertFalse(list(out.parent.glob("*.copying")))
+        self.assertIn(("draw", ["fig/1.txt", "fig/2.txt"]), runner.found)
+        prompts = {task: [item.prompt for item in runner.requests if item.task.id == task] for task in self.FIRST}
+        self.assertIn("Note with the rerun: fix draw\nYour out folder started as a copy of those results.\nWork from the earlier results", prompts["draw"][1])
+        self.assertIn("Note with the rerun: fix choose", prompts["choose"][1])  # a core task is told the note too
+        self.assertIn("current inputs call for", prompts["write"][1])
+        self.assertIn("Judge the work afresh", prompts["final"][1])
+        self.assertNotIn("started as a copy", prompts["final"][1])
+
+    def test_a_link_in_earlier_files_is_not_followed_out_of_the_cell(self):
+        class Linking(self.Files):
+            def run(inner, request, role, project_root, runtime_dir):
+                result = super().run(request, role, project_root, runtime_dir)
+                link = project_root / out_dir("lab", "draw") / "plan"
+                if request.task.id == "draw" and not link.is_symlink():
+                    link.symlink_to(project_root / ".build_wheel/state.json")
+                return result
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(self, "Files", Linking):
+            root = Path(directory)
+            self.run_it(root, ["draw"])
+            self.assertTrue((root / out_dir("lab", "draw") / "plan").is_symlink())
 
 
 class PersonTests(unittest.TestCase):

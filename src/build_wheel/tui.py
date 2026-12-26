@@ -58,6 +58,7 @@ EVENTS = {
     "review_round": ("✎", "magenta", "{role} reviewed {task}, {detail}"),
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
     "rerun_rejected": ("■", "", "{task}: a person {detail}"),
+    "task_kept": ("=", "green", "{task} not run again: {detail}"),
     "task_superseded": ("⊖", "", "{task} result dropped: {detail}"),
     "decision_requested": ("→", "magenta", "coordinator assessing {task}"),
     "decision_challenged": ("?", "magenta", "second look at {task} before asking you: {detail}"),
@@ -66,6 +67,7 @@ EVENTS = {
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
     "user_command": ("→", "cyan", "you asked the coordinator: {detail}"),
     "coordinator_response": ("↩", "cyan", "coordinator: {detail}"),
+    "rule_added": ("§", "cyan", "your rule from now on: {detail}"),
     "command_failed": ("!", "red", "command failed: {detail}"),
     "task_steered": ("↻", "cyan", "coordinator redirected {task}: {detail}"),
     "user_reply": ("↩", "cyan", "you replied on {task}: {detail}"),
@@ -556,6 +558,11 @@ def render_project(view: RunView) -> Text:
     for number, check in enumerate(view.plan.acceptance, 1):
         text.append(f"{number:>2}. ", "dim")
         text.append(check + "\n")
+    if view.plan.rules:
+        text.append(f"\nYour rules ({len(view.plan.rules)})\n", "bold")
+        for number, rule in enumerate(view.plan.rules, 1):
+            text.append(f"{number:>2}. ", "dim")
+            text.append(rule.text).append(f"  for {', '.join(rule.roles) or 'every role'}\n", "dim")
     text.append("\nBrief\n", "bold")
     text.append(view.plan.brief)
     if notes:

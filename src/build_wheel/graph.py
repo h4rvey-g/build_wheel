@@ -19,6 +19,7 @@ from .models import (
     Plan,
     PlanError,
     Role,
+    Rule,
     Task,
     ancestors,
     apply_changes,
@@ -36,6 +37,7 @@ from .models import (
     task_problem,
 )
 from .plan import load_plan, plan_path
+from .plan_audit import user_asks
 from .runner import (
     ASSIGN_PREFIX,
     CHANGE_PREFIX,
@@ -43,7 +45,9 @@ from .runner import (
     PASS_PREFIX,
     RERUN_PREFIX,
     REVIEW_PREFIX,
+    RULE_PREFIX,
     STEER_PREFIX,
+    TASK_PREFIX,
     AgentRequest,
     AgentResult,
     AgentRunner,
@@ -60,6 +64,7 @@ from .runner import (
     prompt_for,
     system_prompt,
     tier_system_prompt,
+    unproven,
     user_messages,
 )
 
@@ -99,6 +104,18 @@ def _remove(path: Path) -> None:
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _content(path: Path) -> str:
+    """Fingerprint of a file's bytes, or of the names and bytes of everything in a folder."""
+    digest = hashlib.sha256()
+    for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
+        if item.is_symlink():
+            digest.update(uuid.uuid4().bytes)  # what it points to can change unseen, so it never counts as unchanged
+        elif item.is_file():
+            with item.open("rb") as stream:
+                digest.update(f"{item.relative_to(path)}\0{hashlib.file_digest(stream, 'sha256').hexdigest()}\n".encode())
+    return digest.hexdigest()
 
 
 def _fingerprint(text: str) -> str:
@@ -169,7 +186,7 @@ RETRY_RULES = (
     'When another role must fix something before the retry, add a task for it and list its id in "after". '
     f"When the task's own definition is the problem, such as a missing input, also fix it with {CHANGE_PREFIX.strip()}, so it doesn't come back. "
     'When a completed task upstream must run again, for example to act on what the user said, map its id to what it is told in "reopen"; '
-    "it and every task after it run again, this one included. "
+    "it runs again, and so does every task after it that its new result reaches, this one included. "
     "Each worker sees its note and nothing else of this decision, not even your earlier notes, so make it complete: "
     "give it what its task needs and keep the rest of the plan out."
 )
@@ -207,6 +224,12 @@ class RunEngine:
         self.changed_tasks: dict[str, dict] = {}  # plan task id -> the approved task, and as the coordinator changed it
         self.replies: dict[str, list[str]] = {}  # task id -> a person's answers to its requests for help, oldest first
         self.asked: dict[str, dict] = {}  # task id -> the coordinator session that handed it to a person, and why
+        self.done: dict[str, dict] = {}  # task id -> when it last finished, on what basis and with which outputs
+        self.basis: dict[str, str] = {}  # running task id -> fingerprint of all that reached it when it started
+        self.rules: list[Rule] = []  # the user's lasting instructions from live commands, on top of the plan's rules
+        self.commands: list[str] = []  # the user's live commands, for the final gate to check
+        self.requested: tuple[str, ...] = ()  # what the user asked for before the run, as the approved audit recorded it
+        self.shown: dict[str, tuple[str, ...]] = {}  # final gate id -> the asks its running attempt was given
 
     def _iteration(self) -> int:
         return len(self.iterations) + 1
@@ -235,6 +258,10 @@ class RunEngine:
         self.added_depends = {task_id: list(extra) for task_id, extra in persisted.get("added_depends", {}).items()}
         self.replies = {task_id: list(texts) for task_id, texts in persisted.get("replies", {}).items()}
         self.asked = {task_id: dict(record) for task_id, record in persisted.get("asked", {}).items()}
+        self.done = {task_id: dict(record) for task_id, record in persisted.get("done", {}).items()}
+        self.rules = [Rule.from_dict(rule, self.plan.roles) for rule in persisted.get("rules", [])]
+        self.commands = list(persisted.get("commands", []))
+        self.requested = user_asks(self.project_root, self.audit_id)
         for task_id, extra in self.added_depends.items():
             if task_id in self.tasks:
                 task = self.tasks[task_id]
@@ -265,6 +292,9 @@ class RunEngine:
                 "changed_tasks": self.changed_tasks,
                 "replies": self.replies,
                 "asked": self.asked,
+                "done": self.done,
+                "rules": [rule.to_dict() for rule in self.rules],
+                "commands": self.commands,
                 "updated_at": time.time(),
             }
         )
@@ -288,6 +318,7 @@ class RunEngine:
         if state["status"] == "running" and self.store.stop_requested():
             state["status"] = "stopped"  # start nothing new; the running tasks finish
         if state["status"] == "running":
+            self._keep_unchanged(state)
             # A person is working with an agent of these roles, which takes the role's place until they close it.
             attending = {record.get("role") for _, record, live in self.store.attaches() if live}
             completed, held = set(state["completed"]), set(state["blocked"])
@@ -318,31 +349,134 @@ class RunEngine:
                     self.store.activity.emit("deadlock", detail="no pending task has satisfied dependencies")
         return state
 
+    def _final(self, task: Task) -> bool:
+        """Whether the task is the gate after all the plan's other work, whose verdict covers the whole run."""
+        return bool(task.gate) and ancestors(self.tasks.values()).get(task.id, set()) >= {item.id for item in self.plan.tasks} - {task.id}
+
+    def _rules(self, name: str) -> list[str]:
+        """The user's rules a role is told: its own, and those of the roles whose work it reviews or may send back.
+
+        Core roles see the whole job, so they get every rule, with the roles it is for."""
+        tasks = self.tasks.values()
+        judged = {task.role for task in tasks if task.review and task.review.by == name}
+        judged |= {self.tasks[target].role for task in tasks if task.gate and task.role == name for target in task.gate.may_rerun_from}
+        lines = []
+        for rule in (*self.plan.rules, *self.rules):
+            if not rule.roles or name in rule.roles:
+                lines.append(rule.text)
+            elif is_core(self.plan.roles[name]):
+                lines.append(f"{rule.text} (for {', '.join(rule.roles)})")
+            elif judged & set(rule.roles):
+                lines.append(f"{rule.text} (for work you judge)")
+        return lines
+
+    def _asks(self) -> tuple[str, ...]:
+        """Everything the user asked for, before and during the run, oldest first."""
+        return (
+            *self.requested,
+            *(f"The user's rule: {rule.text}" for rule in self.plan.rules if not any(rule.text in ask for ask in self.requested)),
+            *(f"During the run, the user said: {text}" for text in self.commands),
+            *(f"Answering a request for help on {task_id!r}, the user said: {text}" for task_id, texts in self.replies.items() for text in texts if text),
+        )
+
+    def _told(self, task_id: str) -> list[dict]:
+        """The reruns that sent work back to this very task since it last finished: it still has to answer them."""
+        if record := self.done.get(task_id):
+            return [item for item in self.iterations if item["from"] == task_id and item["time"] >= record["time"]]
+        last = self._last_reset(task_id)  # a run started before finished tasks were recorded
+        return [last] if last and last["from"] == task_id else []
+
+    def _aside(self, task: Task) -> Path | None:
+        """The newest out folder a rerun moved aside for this task."""
+        out = self.project_root / out_dir(task.role, task.id)
+        folders = (out.with_name(f"{out.name}.before-iteration-{item['iteration']}") for item in reversed(self.iterations))
+        return next((folder for folder in folders if folder.is_dir() and not folder.is_symlink()), None)
+
+    def _comparable(self, task: Task) -> bool:
+        """Whether declared inputs tell all that upstream work feeds this task. Core roles read the whole project, the final
+        gate answers for the whole run, and a task without declared inputs gives nothing to compare."""
+        return bool(task.role and task.inputs) and not is_core(self.plan.roles[task.role]) and not self._final(task)
+
+    def _basis(self, task: Task) -> str:
+        """Fingerprint of everything that reaches a comparable task: its definition, roles, rules, inputs, messages and answers."""
+        inputs = {
+            name: _content(self.project_root / out_dir(self.tasks[source].role, source) / name) for source, names in task.inputs.items() for name in names
+        }
+        earlier, new = self.messages.for_role(task.role)
+        told = [self._inputs(task), [message.body for message in (*earlier, *new)], self.replies.get(task.id, [])]
+        workers = [[self.plan.roles[name].to_dict(), self._rules(name)] for name in (task.role, *([task.review.by] if task.review else []))]
+        return _fingerprint(json.dumps([task.to_dict(), workers, inputs, told], sort_keys=True))
+
+    def _delivery(self, task: Task, folder: Path) -> dict[str, str]:
+        return {name: _content(folder / name) for name in task.outputs if (folder / name).exists()}
+
+    def _unchanged(self, task: Task) -> bool:
+        """Whether running a task that a rerun reset would only repeat its last finished run."""
+        record = self.done.get(task.id)
+        if not record or not self._comparable(task) or self.notes.get(task.id) or self._told(task.id):
+            return False
+        if (self.project_root / out_dir(task.role, task.id)).exists():
+            return False  # an attempt since the rerun has started on it
+        # An upstream task that ran since can also reach this one outside its inputs: through their role's cell, or a project path.
+        reads = [path for path in effective_role(self.plan.roles[task.role], task).permissions.read if not covers(PLAN_DIR, path)]
+        for upstream in (self.tasks[item] for item in ancestors(self.tasks.values()).get(task.id, ())):
+            if self.done.get(upstream.id, {}).get("time", float("inf")) < record["time"]:
+                continue
+            if upstream.role == task.role or any(covers(a, b) or covers(b, a) for a in self._writes(upstream) for b in reads):
+                return False
+        aside = self._aside(task)
+        return aside is not None and record["basis"] == self._basis(task) and record["outputs"] == self._delivery(task, aside)
+
+    def _keep_unchanged(self, state: GraphState) -> None:
+        """Give reset tasks their finished result back where nothing that reaches them changed, upstream first."""
+        if not self.iterations:
+            return
+        running = {task.id for task, *_ in self.running.values()}
+        for task in run_order(self.tasks.values()):
+            if task.id not in state["pending"] or task.id in running or task.id in state["blocked"] or not set(task.depends_on) <= set(state["completed"]):
+                continue
+            try:
+                if not self._unchanged(task):
+                    continue
+                self._aside(task).rename(self.project_root / out_dir(task.role, task.id))
+            except OSError:
+                continue  # unreadable or gone: do the task again
+            state["completed"].append(task.id)
+            state["pending"] = [item for item in state["pending"] if item != task.id]
+            self.store.activity.emit("task_kept", role=task.role, task=task.id, detail="nothing it uses changed, so its earlier result stands")
+            self._persist(state)
+
     def _start(self, task: Task) -> None:
         role = effective_role(self.plan.roles[task.role], task)
         used = {instance for other, _, _, instance, _ in self.running.values() if other.role == task.role}
         instance = min(set(range(1, role.instances + 1)) - used)
         earlier, new = self.messages.for_role(task.role)
-        rerun = self._last_reset(task.id)
-        kept = f"{out_dir(task.role, task.id)}.before-iteration-{rerun['iteration']}" if rerun else ""
-        if rerun and not (self.project_root / kept).exists():
+        rerun, aside = self._last_reset(task.id), self._aside(task)
+        if aside is None:
             rerun = None  # it had not run before the rerun, so it starts as new
+        kept = f"{out_dir(task.role, '')}{aside.name}" if aside else ""
+        told = self._told(task.id) if rerun else []
+        # A gate that only has to judge the redone work does so afresh, without its earlier answer in front of it.
+        resume = bool(rerun) and not (task.gate and not told)
+        copied = resume and _delivered(aside)
         if rerun and is_core(role):
             preface = (
                 f"This is iteration {rerun['iteration']} of the run: {rerun['gate']} sent the work back to "
                 f"{rerun['from']!r}: {rerun['reason']}\nResults of this task from earlier iterations are superseded; "
-                f"its earlier outputs were moved to {kept}/. Keep earlier results for the record, put the new results alongside, "
-                "and say what changed."
+                f"its earlier outputs are kept in {kept}/."
             )
-        elif rerun and task.id == rerun["from"]:  # a compartment hears only the note, not which gate objected or why
-            preface = (
-                f"This task runs again; its earlier results are superseded and kept in {kept}/. "
-                + (f"Note with the rerun: {rerun['note']}" if rerun.get("note") else "Redo it and say what changed.")
-            )
+        elif told:  # a compartment hears only the note, not which gate objected or why
+            preface = f"This task runs again; its earlier results are superseded and kept in {kept}/."
         elif rerun:  # the note is written for the task the work went back to, and may say what this one must not know
-            preface = (
-                f"This task runs again because work it depends on was redone; its earlier results are superseded and kept in {kept}/. "
-                "Redo it from its current inputs and say what changed."
+            preface = f"This task runs again because work it depends on was redone; its earlier results are superseded and kept in {kept}/."
+        if rerun:
+            preface += "".join(f"\nNote with the rerun: {item['note']}" for item in told if item.get("note"))
+            preface += "\nYour out folder started as a copy of those results." if copied else ""
+            preface += (
+                "\nWork from the earlier results: change what the note or the current inputs call for, check that the rest still holds, "
+                "and leave files that need no change exactly as they are. Start over only if they can't be repaired. Say what changed."
+                if resume
+                else "\nJudge the work afresh from the current inputs, and say what changed."
             )
         # Who wrote each part: the system prompt gives only the plan's text the user's authority.
         approved = next((item for item in self.plan.tasks if item.id == task.id), None)
@@ -356,15 +490,33 @@ class RunEngine:
             # only the newest: each note briefs the next attempt in full, and older ones carry stale limits
             prompt += f"\n\nGuidance from the coordinator for this attempt, an agent's advice that never overrides the plan:\n- {self.notes[task.id][-1]}"
         task = replace(task, prompt=prompt)
+        self.basis.pop(task.id, None)
         try:
+            if copied:
+                self._resume(task, aside)
             problem = self._stage(task)
+            if not problem and self._comparable(task):
+                self.basis[task.id] = self._basis(self.tasks[task.id])  # without this attempt's preface and guidance
         except OSError as exc:
             problem = f"could not stage inputs: {exc}"
         request = self._request_for(task, role, task.prompt)
+        if is_core(role) and self._final(task):
+            self.shown[task.id] = self._asks()
+            request = replace(request, asks=self.shown[task.id])
         request = replace(request, prompt=prompt_for(request, role, new, earlier, self._inputs(task)))
         self.store.activity.emit("task_started", role=task.role, task=task.id, instance=instance if role.instances > 1 else None)
         work = (lambda: (AgentResult(1, "", problem), [], [])) if problem else (lambda: self._run_task(request, role))
         self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance, request.control)
+
+    def _resume(self, task: Task, aside: Path) -> None:
+        """Start the out folder as a copy of the superseded one, unless an attempt of this iteration already has."""
+        out = self.project_root.resolve() / out_dir(task.role, task.id)
+        if out.exists() or out.parent.resolve() != out.parent:
+            return  # _stage refuses the link
+        partial = out.with_name(f"{out.name}.copying")
+        _remove(partial)
+        shutil.copytree(aside, partial, symlinks=True)  # never follows a link out of the cell
+        partial.rename(out)  # only a whole copy counts
 
     def _inputs(self, task: Task) -> dict[str, str]:
         """Each input file of the task and what it contains, as its producer declared."""
@@ -404,8 +556,17 @@ class RunEngine:
             return AgentResult(1, "", f"runner error: {exc!r}")
 
     def _run_task(self, request: AgentRequest, role: Role) -> tuple[AgentResult, list[AgentResult], list[str]]:
-        """Do the task, reviewed if it has a review, then check that it delivered every declared output."""
+        """Do the task, reviewed if it has a review, then check that it delivered every declared output and, for the final
+        gate, that its pass accounts for everything the user asked for."""
         result, reviews, rounds = self._work(request, role)
+        if result.ok and not _stop_reason(result.output) and (problem := unproven(request.asks, result.output)):
+            prompt = f"Your pass was refused: {problem}. Check what is missing, then give your whole decision again: a pass that accounts for every item, or a rerun. Escalate if an item can't be met by either."
+            again = replace(request, task=replace(request.task, prompt=prompt))
+            fixed = self._run_agent(replace(again, prompt=prompt_for(again, role, [], [], self._inputs(request.task))), role)
+            rounds.append(fixed.output)
+            result = replace(fixed, report="\n\n".join(part for part in (result.report.strip(), fixed.report.strip()) if part))
+            if result.ok and not _stop_reason(result.output) and (problem := unproven(request.asks, result.output)):
+                return replace(result, exit_code=1, error=problem), reviews, rounds
         if result.ok and not any(_stop_reason(item.output) for item in (result, *reviews)) and (problem := self._undelivered(request.task)):
             return replace(result, exit_code=1, error=problem), reviews, rounds
         return result, reviews, rounds
@@ -538,7 +699,7 @@ class RunEngine:
             model=runtime["model"],
             cli=runtime["cli"],
             thinking=runtime["thinking"],
-            system=tier_system_prompt(model_plan.tier_for(task.role), system_prompt(task.role, role)),
+            system=tier_system_prompt(model_plan.tier_for(task.role), system_prompt(task.role, role, self._rules(task.role))),
         )
 
     def _assign(self, state: GraphState, tasks: list[Task]) -> None:
@@ -582,7 +743,8 @@ class RunEngine:
         self._persist(state)
 
     def _rerun(self, state: GraphState, gate: str, target: str, reason: str, note: str = "") -> None:
-        """Start a new iteration: `target` and every task after it run again. Nothing is deleted; history is kept."""
+        """Start a new iteration: `target` runs again, and so does every task after it, except those _keep_unchanged finds
+        nothing new for. Nothing is deleted; history is kept."""
         before = ancestors(self.tasks.values())
         reset = {target} | {task_id for task_id, upstream in before.items() if target in upstream}
         iteration = self._iteration() + 1
@@ -656,9 +818,18 @@ class RunEngine:
             "with files intact and normal checks, including review. Changing a running task implies after. "
             "The worker sees only your latest note, not the command; include any still relevant guidance. "
             "Tell it how to resume from partial files without repeating irreversible actions. "
-            "Do not target done or held tasks, skip approvals, or share unrelated context. "
-            "For a question alone, use no markers. To stop new work and let running tasks finish, emit:\n"
-            f'{DECISION_PREFIX}{{"action":"stop","reason":"why"}}'
+            "Do not target done or held tasks, skip approvals, or share unrelated context.\n"
+            "A note ends with the attempt. Whatever in the command holds beyond it, such as how to write, which methods to use or what to leave out, "
+            "make a rule, one line per part and set of roles:\n"
+            f'{RULE_PREFIX}{{"roles":["role-id"],"text":"the user\'s exact words"}}\n'
+            "Quote the command word for word, without the parts these roles must not know. Name every role whose work it shapes; whoever reviews that work or "
+            "may send it back is told too. The rule stands in their system prompt from their next start to the end of the run, "
+            "so also redirect a running task that must follow it now. "
+            "The final gate checks every command against the finished work, and sends back work done before it.\n"
+            "To stop new work and let running tasks finish, emit:\n"
+            f'{DECISION_PREFIX}{{"action":"stop","reason":"why"}}\n'
+            "If the command only asks a question and wants nothing done, answer it and emit this line alone, so the final gate has nothing to check:\n"
+            f'{DECISION_PREFIX}{{"action":"answered"}}'
         )
 
     def _apply_commands(self, state: GraphState) -> None:
@@ -668,6 +839,8 @@ class RunEngine:
             if state["status"] != "running" or self.store.stop_requested() or "coordinator" not in self.plan.roles:
                 self.store.activity.emit("command_failed", detail="the run is stopping or has no coordinator")
                 continue
+            self.commands.append(text)  # before anything can go wrong with it: the final gate checks it either way
+            self._persist(state)
             active = {task.id: control for task, *_, control in self.running.values()}
             asked = Task(f"steer-{uuid.uuid4().hex[:8]}", "coordinator", self._command_prompt(text, state, active))
             session = f"{self.run_id}-steer"
@@ -680,6 +853,7 @@ class RunEngine:
             self._record_messages([output], asked, self.plan.roles["coordinator"])
             new_tasks, rejected = parse_task_requests(output, "coordinator", tuple(self.plan.roles), set(self.tasks))
             self._reject(asked, rejected)
+            self._add_rules(output, text, asked)
             before = {key: self.tasks[key] for key in active}
             self._extend_plan(state, new_tasks, output, asked, session)
             # A new prerequisite (including work added under a running final gate) invalidates the old attempt.
@@ -706,11 +880,31 @@ class RunEngine:
                         detail = "interrupt requested"
                 self.store.activity.emit("task_steered", role="coordinator", task=target, detail=detail)
             for line, value in marker_values(output, DECISION_PREFIX):
-                if isinstance(value, dict) and value.get("action") == "stop":
+                action = value.get("action") if isinstance(value, dict) else None
+                acts = [item for prefix in (STEER_PREFIX, RULE_PREFIX, TASK_PREFIX, CHANGE_PREFIX) for item in marker_values(output, prefix)]
+                if action == "stop":
                     self.store.request_stop()
+                elif action == "answered" and not acts:
+                    self.commands.remove(text)
                 else:
-                    self._reject(asked, (f"only stop is a live run decision: {line}",))
+                    self._reject(asked, (f"a live run decision is stop, or answered on its own: {line}",))
             self._persist(state)
+
+    def _add_rules(self, output: str, command: str, asked: Task) -> None:
+        """Keep the lasting parts of a live command as the user's rules. Only the user's own words get that authority."""
+        for line, value in marker_values(output, RULE_PREFIX):
+            try:
+                rule = Rule.from_dict(value, self.plan.roles)
+            except PlanError as exc:
+                self._reject(asked, (f"{exc}: {line}",))
+                continue
+            if not rule.roles:
+                self._reject(asked, (f"name the roles the rule is for: {line}",))
+            elif " ".join(rule.text.split()) not in " ".join(command.split()):
+                self._reject(asked, (f"a rule quotes the user's command word for word: {line}",))
+            elif rule not in self.rules:
+                self.rules.append(rule)
+                self.store.activity.emit("rule_added", role="coordinator", detail=f"{rule.text} (for {', '.join(rule.roles)})")
 
     def _apply_replies(self, state: GraphState) -> None:
         """A person's answers, typed as a reply or written in the coordinator session that asked them (build-wheel attach).
@@ -869,6 +1063,10 @@ class RunEngine:
                 result, rerun = AgentResult(1, result.output, problem), None
         if result.ok or blocked or escalated:
             self.messages.mark_read(task.role, shown)  # a failed attempt is shown them again
+        if passed and result.ok and task_id in self.shown and self.shown[task_id] != self._asks():
+            self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="the user asked for more while it ran")
+            self._persist(state)
+            return state  # still pending: it judges again, with everything the user asked for
         if rerun and task.gate.approve == "human":
             self.proposal = {"gate": task_id, "from": target, "reason": reason, **({"note": note} if note else {})}
             state["blocked"].append(task_id)
@@ -890,6 +1088,9 @@ class RunEngine:
             self._extend_plan(state, new_tasks, result.output, task, self._session(task.role, task_id))
             state.setdefault("completed", []).append(task_id)
             state["pending"] = [item for item in state.get("pending", []) if item != task_id]
+            basis = self.basis.pop(task_id, "")
+            outputs = self._delivery(task, self.project_root / out_dir(task.role, task_id)) if basis else {}
+            self.done[task_id] = {"time": time.time(), "basis": basis, "outputs": outputs}
             detail = f"passed: {passed['reason']}" if passed else ""
             self.store.activity.emit("task_completed", role=task.role, task=task.id, detail=detail)
         else:

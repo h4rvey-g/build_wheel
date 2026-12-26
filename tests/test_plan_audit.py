@@ -9,6 +9,7 @@ from unittest import mock
 from audit_fixture import verdict
 
 from build_wheel.cli import main
+from build_wheel.plan_audit import user_asks
 from build_wheel.runner import AgentResult, SubprocessRunner
 from build_wheel.tui import load_view, render_project
 
@@ -40,6 +41,13 @@ class AuditTests(unittest.TestCase):
         ]
         self.plan.write_text(json.dumps(self.data))
         self.req.write_text(json.dumps({"original_prompt": "Verify the result"}))
+
+    def test_a_changed_snapshot_of_the_requirements_blocks_the_launch(self):
+        self.cmd("check", 0)
+        snapshot = next((self.folder / "plan-history").glob("*/requirements.json"))
+        self.assertEqual(user_asks(self.root, snapshot.parent.name)[0], "The original request, in full: Verify the result")
+        snapshot.write_text(json.dumps({"original_prompt": "Anything goes"}))
+        self.assertIn("invalid plan-audit.json; run build-wheel check", self.cmd("start", 2))
 
     def cmd(self, command, code):
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
