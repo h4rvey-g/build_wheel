@@ -168,18 +168,34 @@ the project and is not a task in the plan. It uses the plan's default CLI
 The same sandbox and provider trust limits described above
 apply. Don't put secrets in either file.
 
-The auditor maps the requirements to tasks and evidence, then looks for a
-path where every gate passes but the user goal is unmet. For example, a
-reproducible negative study doesn't satisfy a request to continue exploring
-until a novel lead is found. Limits and the outcome when no lead qualifies
-need explicit agreement.
+The auditor maps the requirements to tasks and evidence, then walks through
+the run as the runtime would execute it:
 
-- **PASS** (exit 0): review the exact version before starting it.
+- where each task gets what its prompt needs;
+- whether a rejection can go back to the task that must change;
+- what ends each loop if nothing ever passes;
+- whether the goal can be reached at all, and how early the run finds out;
+- obvious waste: redundant tasks and checks, work that goes on after its
+  outcome is settled, records the runtime keeps already, needless complexity.
+  Compartments, independent verifiers and roles you asked for are not waste.
+
+It also looks for a path where every gate passes but the user goal is unmet.
+For example, a reproducible negative study doesn't satisfy a request to
+continue exploring until a novel lead is found. Limits and the outcome when no
+lead qualifies need explicit agreement.
+
+What a normal run would hit, and the planner can fix, is a finding and blocks
+the plan. Anything less likely, cheap, or following from your own choice is a
+risk: `check` and the TUI show it as a warning, and it doesn't block. A model's
+judgment varies between audits of the same plan, so read the risks of a PASS.
+
+- **PASS** (exit 0): review the exact version, and its risks, before starting it.
 - **REVISE** (exit 2): repair the plan and check again.
 - **CLARIFY** (exit 2): resolve the questions with the user, record the
   answers and check again. Do not silently weaken the goal.
 
-Missing inputs, errors and ambiguous replies also block launch. The TUI
+Missing inputs, errors and ambiguous replies also block launch; a reply in the
+wrong form gets one more turn first. The TUI
 project row shows the saved review. Starting or resuming checks the SHA-256
 hashes of the effective plan and requirements locally without another model
 call. Editing either input (including in-plan model settings) requires a
@@ -193,6 +209,7 @@ build-wheel check .   # validate, run the independent auditor and save the verdi
 build-wheel start .   # start, or continue a stopped, failed, blocked, or crashed run
 build-wheel tui .     # review, start, and watch the run
 build-wheel status .  # raw run state as JSON
+build-wheel steer . "Have fetch use the local copy and add a check before report"
 build-wheel stop .    # stop after the running tasks finish
 build-wheel approve . # go back as a gate task proposed, then continue
 build-wheel reject .  # keep the results instead, then continue
@@ -200,27 +217,63 @@ build-wheel attach . TASK        # talk a blocked task through with the coordina
 build-wheel reply . TASK "text"  # or answer it in one message; empty once you did what it asked
 ```
 
+**During a live run**, press `c` anywhere in the TUI or use
+`build-wheel steer . "…"` to ask the coordinator a question or give an
+instruction. Name the task IDs if you have particular work in mind. You don't
+need to wait for a blocker. Commands queue in order; a busy coordinator
+finishes its current decision first. Check **project → Activity** for the
+response, redirects and rejected instructions, or read
+`.build_wheel/activity.jsonl`. Commands and replies are logged; keep
+credentials out of them. Sending a command never starts or resumes a run.
+
+The coordinator can add or change tasks, guide pending work, stop new starts,
+or redirect a running task. For each redirect it chooses whether to let the
+current CLI call finish (`after`) or stop that task's process group, including
+its tools (`interrupt`). The latter can leave partial writes and cannot undo
+external actions. Other workers keep running. Once the old call exits, its
+result and messages are discarded without counting a failure. The worker
+continues with the files on disk, the updated task and the coordinator's
+task-specific guidance, not your full command. pi reuses the task session.
+Normal dependencies, reviews and approvals still apply, even if the command
+arrived during review. Use `t` for a blocked task and `a`/`n` for a rerun
+proposal.
+
 `start` runs detached and refuses a plan that `check` reports errors for.
 Workers fix and rerun their own failing checks. A worker or reviewer that
 cannot proceed sends `BUILD_WHEEL_ESCALATE`. Even a `BUILD_WHEEL_BLOCKED`
 from an older worker prompt goes to the coordinator for a decision, not
 straight to you. The coordinator checks existing resources and permissions,
 and sees what the task's out folder actually holds, then can resolve the
-problem and retry with guidance, schedule a prerequisite, reopen a completed
-task upstream so it and everything after it run again, request a specific
-human action, or stop the run. Ordinary failures take the
-same route. Without a coordinator the run fails on escalation. Three failed
+problem and retry with guidance, schedule a prerequisite, change the task
+itself (see below), reopen a completed task upstream so it and everything after
+it run again, request a specific human action, or stop the run. Ordinary
+failures take the same route. Without a coordinator the run fails on escalation. Three failed
 or escalated attempts stop the run; `start` gives it fresh attempts.
+
+The coordinator can change the plan's tasks while the run goes on, in any of
+its replies, with `BUILD_WHEEL_CHANGE`: a task's `prompt`, `depends_on`,
+`inputs` or `outputs`, and a gate's `may_rerun_from`. So a missing input or a
+task that a loop reruns for nothing is fixed once, not noted every round. A
+change lasts for the rest of the run and applies from the task's next start; a
+finished task keeps its result until the work goes back to it. The brief, the
+acceptance checks, roles, paths, models, reviews and gate prompts stay as you
+approved them, and no change may let a task skip a gate or reviewed task it
+waits for. The changes in one reply apply together or not at all; if they don't
+fit, the coordinator gets one turn to correct them. They take no approval:
+the activity shows each with its reason, and `state.json` keeps the approved and
+the changed task under `changed_tasks`. `plan.json` stays as audited. If you
+rewrite a changed task there, your version replaces the coordinator's.
 
 Each agent gets a system prompt and a task prompt. The system prompt is
 appended to the CLI's own (`--append-system-prompt` for pi and Claude Code,
 `developer_instructions` for Codex) and holds what is fixed for the role: the
 runtime's rules, the role prompt, the marker lines it may use, and the rule
 that the plan outranks the agent's own configuration. The task prompt holds
-the current task, marked `From the approved plan` or `Added by the
-coordinator`, the coordinator's guidance, the inbox, and the task's paths.
-Only the plan's text and your answers to a blocked task carry your authority;
-where an answer conflicts with the plan, your answer wins. Guidance,
+the current task, marked `From the approved plan`, `Added by the
+coordinator` or `Changed by the coordinator`, the coordinator's guidance, the inbox, and the task's paths.
+Your live commands go to the coordinator as your instructions. Workers get
+the plan and your answers to a blocked task as your instructions; where an
+answer conflicts with the plan, your answer wins. Guidance,
 messages, reports and review notes from agents inform the work but never
 override the plan.
 
@@ -306,9 +359,10 @@ you. Press `l` to focus Activity and ↑/↓ to show an event in full on the rig
 new events keep your place. `Esc` returns to the left side.
 
 The footer shows the available actions: `s` start or continue, `x` stop,
-`a` approve or `n` reject a proposed rerun, `t` answer the selected (or
-first) blocked task, `e` edit the plan, `m` choose models (below), `?` explain
-the symbols and keys. Starting, stopping, and deciding take two presses.
+`c` command the coordinator, `a` approve or `n` reject a proposed rerun,
+`t` answer the selected (or first) blocked task, `e` edit the plan, `m` choose
+models (below), `?` explain the symbols and keys. Starting, stopping, and
+deciding take two presses.
 
 On the project row, `m` selects the model for a tier. For pi you can filter
 the list or type a model ID, then save it for this plan only or for this plan

@@ -28,9 +28,9 @@ from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static,
 from textual.widgets.tree import TreeNode
 
 from .activity import RunStore
-from .cli import LaunchError, decide, launch, reply
+from .cli import LaunchError, decide, launch, reply, steer
 from .graph import MessageStore
-from .models import TIERS, Plan, PlanError, Task, ancestors, cell, effective_role, manual_dir, out_dir, report_file, run_order
+from .models import TIERS, Plan, PlanError, Task, ancestors, apply_changes, cell, effective_role, manual_dir, out_dir, report_file, run_order
 from .plan import check_plan, load_models, load_plan, plan_path, set_role_runtime, set_role_tier, set_tier_model
 from .plan_audit import audit_findings
 from .runner import THINKING, pi_models
@@ -53,6 +53,7 @@ EVENTS = {
     "task_blocked": ("⊘", "red", "{role} is blocked on {task}, needs: {detail}"),
     "marker_rejected": ("⚠", "yellow", "{role} line dropped in {task}: {detail}"),
     "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
+    "task_changed": ("±", "cyan", "coordinator changed {task}: {detail}"),
     "task_assigned": ("→", "cyan", "{task} assigned to {role} {detail}"),
     "review_round": ("✎", "magenta", "{role} reviewed {task}, {detail}"),
     "rerun": ("↺", "magenta", "{task} sent the work back, {detail}"),
@@ -63,6 +64,10 @@ EVENTS = {
     "decision_retry": ("↻", "magenta", "coordinator retries {task} {detail}"),
     "decision_stopped": ("■", "red", "coordinator stopped the run at {task}: {detail}"),
     "decision_failed": ("✗", "red", "coordinator failed to decide on {task}: {detail}"),
+    "user_command": ("→", "cyan", "you asked the coordinator: {detail}"),
+    "coordinator_response": ("↩", "cyan", "coordinator: {detail}"),
+    "command_failed": ("!", "red", "command failed: {detail}"),
+    "task_steered": ("↻", "cyan", "coordinator redirected {task}: {detail}"),
     "user_reply": ("↩", "cyan", "you replied on {task}: {detail}"),
     "user_attached": ("↩", "cyan", "you opened the coordinator on {task}: {detail}"),
     "user_detached": ("⊘", "red", "you left {task}: {detail}"),
@@ -228,6 +233,9 @@ def load_view(root: Path, now: float | None = None, log: EventLog | None = None)
             continue
         if task.id not in static_ids:
             tasks.append(task)
+    current = {task.id: task for task in tasks}
+    apply_changes(current, state.get("changed_tasks", {}))
+    tasks = list(current.values())
     assignments = state.get("assignments", {})
     added = state.get("added_depends", {})
     for index, task in enumerate(tasks):
@@ -872,7 +880,7 @@ def activity_events(view: RunView, selected: str) -> list[int]:
         if role is not None:
             keep = role in (event.get("role"), event.get("recipient"))
         else:
-            keep = task == selected if selected in tasks else task not in tasks
+            keep = task == selected if selected in tasks else task not in tasks or event["event"] == "task_steered"
         if keep:
             found.append(index)
     return found
@@ -1131,7 +1139,7 @@ class HelpScreen(ModalScreen[None]):
 
 
 class ReplyScreen(ModalScreen[str | None]):
-    """A person's answer to a blocked task. Enter sends it, and an empty one just retries; Esc cancels."""
+    """A reply to a blocked task, or a live command to the coordinator when no task is specified."""
 
     DEFAULT_CSS = """
     ReplyScreen { align: center middle; }
@@ -1141,12 +1149,16 @@ class ReplyScreen(ModalScreen[str | None]):
     """
     BINDINGS = (("escape", "dismiss", "Cancel"),)
 
-    def __init__(self, task: str, question: str, talk: str = ""):
+    def __init__(self, task: str | None = None, question: str = "", talk: str = ""):
         super().__init__()
         self.task_id, self.question, self.talk = task, question, talk
 
     def compose(self) -> ComposeResult:
         with Vertical(id="reply"):
+            if self.task_id is None:
+                yield Input(placeholder="What should the coordinator do? Name any specific tasks.")
+                yield Static("Enter sends · Esc cancels · The coordinator may interrupt running tools. See project Activity.", classes="hint")
+                return
             yield Static(f"Needs: {self.question}", classes="question")
             yield Input(placeholder="your answer, or empty once you have done what it needs")
             yield Static(
@@ -1157,7 +1169,7 @@ class ReplyScreen(ModalScreen[str | None]):
             )
 
     def on_mount(self) -> None:
-        self.query_one("#reply").border_title = f"Reply to {self.task_id}"
+        self.query_one("#reply").border_title = f"Reply to {self.task_id}" if self.task_id else "Command the coordinator"
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value.strip())
@@ -1190,6 +1202,7 @@ class BuildWheelApp(App[None]):
         ("x", "stop", "Stop"),  # the confirmation says it waits for the running tasks
         ("a", "approve", "Approve going back"),
         ("n", "reject", "Keep the results"),
+        ("c", "steer", "Coordinator"),
         ("t", "reply", "Reply"),
         ("e", "edit", "Edit plan"),
         ("m", "runtime", "Model"),
@@ -1471,6 +1484,7 @@ class BuildWheelApp(App[None]):
             "stop": running and not self.view.stop_requested,
             "approve": bool(self.view.proposal),
             "reject": bool(self.view.proposal),
+            "steer": running and not self.view.stop_requested and bool(self.view.plan and "coordinator" in self.view.plan.roles),
             "reply": self._reply_target() is not None,
             "edit": not running and plan_path(self.root).exists(),
             "runtime": self._runtime_role() is not None,
@@ -1527,6 +1541,16 @@ class BuildWheelApp(App[None]):
     def action_reject(self) -> None:
         if self._confirmed("reject", "Press n again to keep the results and go on"):
             self._decide("reject")
+
+    def action_steer(self) -> None:
+        def send(text: str | None) -> None:
+            if text:
+                try:
+                    self.notify(steer(self.root, text))
+                except ACTION_ERRORS as exc:
+                    self.notify(str(exc), severity="error")
+
+        self.push_screen(ReplyScreen(), send)
 
     def action_reply(self) -> None:
         """Open the coordinator session that asked, in a Rex float pane; elsewhere, or for other CLIs, ask for a typed reply."""

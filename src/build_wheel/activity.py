@@ -5,11 +5,13 @@ import json
 import os
 import subprocess
 import time
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
 
 
-FOR_A_PERSON = ("task_blocked", "decision_stopped")  # a person acts on these, so they are kept whole
+FOR_A_PERSON = ("task_blocked", "decision_stopped", "user_command", "coordinator_response")  # a person acts on these, so they are kept whole
 
 
 class ActivityLog:
@@ -60,6 +62,7 @@ class RunStore:
         self.pid_path = root / ".build_wheel" / "pid"
         self.decision_path = root / ".build_wheel" / "decision"
         self.replies_path = root / ".build_wheel" / "replies"
+        self.commands_path = root / ".build_wheel" / "commands"
         self.attached_path = root / ".build_wheel" / "attached"
         self.activity = ActivityLog(root / ".build_wheel" / "activity.jsonl")
 
@@ -93,6 +96,29 @@ class RunStore:
             return None
         self.decision_path.unlink(missing_ok=True)
         return decision if decision in ("approve", "reject") else None
+
+    def command(self, text: str, started_at: float | None) -> Path:
+        """One file per instruction. A resume reuses the run id, but not the launch time."""
+        path = self.commands_path / f"{time.time_ns()}-{uuid.uuid4().hex}.json"
+        atomic_json_write(path, {"text": text, "started_at": started_at})
+        return path
+
+    def commands_waiting(self) -> bool:
+        return any(self.commands_path.glob("*.json"))
+
+    def take_commands(self, started_at: float | None) -> Iterator[str]:
+        for path in sorted(self.commands_path.glob("*.json")):
+            try:
+                command = json.loads(path.read_text())
+                text = command["text"]
+                if command["started_at"] != started_at or not isinstance(text, str) or not text.strip():
+                    raise ValueError("stale or empty command")
+            except (OSError, ValueError, KeyError, TypeError):
+                self.activity.emit("command_failed", detail="discarded an unreadable or stale command")
+                path.unlink(missing_ok=True)
+                continue
+            path.unlink(missing_ok=True)
+            yield text.strip()
 
     def reply(self, task: str, text: str) -> None:
         """A person's answer to a blocked task. One file per reply, so the TUI and the runner never write the same file."""

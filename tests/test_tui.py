@@ -116,6 +116,17 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(rows["repair"][1], "↑2")
         self.assertIn("needs        ✓ build  ○ repair", render_task(view, "review").plain)
 
+    def test_a_task_the_coordinator_changed_shows_its_current_definition(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, state=RUNNING["state"])
+            approved = next(item.task for item in load_view(root).tasks if item.task.id == "report").to_dict()
+            changed = {"approved": approved, "task": {**approved, "prompt": "report the pulse", "depends_on": ["build"]}}
+            make_project(root, state={**RUNNING["state"], "changed_tasks": {"report": changed}}, plan=False)
+            detail = render_task(load_view(root), "report").plain
+        self.assertIn("report the pulse", detail)
+        self.assertIn("needs        ✓ build", detail)
+
     def test_retry_does_not_show_an_old_report_or_error_as_the_current_result(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):
             root = Path(directory)
@@ -475,6 +486,28 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                     launch.assert_not_called()
                     await pilot.press("s")
                     launch.assert_called_once_with(root)
+
+    async def test_c_commands_the_coordinator_without_a_blocked_task(self):
+        with tempfile.TemporaryDirectory() as directory, runner(alive=True):
+            root = Path(directory)
+            make_project(root, **RUNNING)
+            store = RunStore(root)
+            app = BuildWheelApp(root)
+            async with app.run_test(size=(120, 40)) as pilot:
+                self.assertFalse(app.check_action("reply", ()))
+                await pilot.press("c", "x", "escape", "c", "enter")
+                self.assertFalse(store.commands_waiting())
+                await pilot.press("c", "c", "q", "x", "enter")
+                self.assertEqual(list(store.take_commands(0)), ["cqx"])
+                self.assertFalse(store.stop_requested())
+                with store.activity.path.open("a") as log:
+                    log.write("\n")  # end the fixture's partial line
+                store.activity.emit("coordinator_response", role="coordinator", detail="adjusting review")
+                store.activity.emit("task_steered", role="coordinator", task="review", detail="after")
+                view = load_view(root)
+                self.assertIn("adjusting review", render_activity(view, "project"))
+                self.assertIn("redirected review", render_activity(view, "project"))
+                self.assertIn("redirected review", render_activity(view, "review"))
 
     async def test_during_the_run_it_follows_the_running_task_and_stop_needs_two_presses(self):
         with tempfile.TemporaryDirectory() as directory, runner(alive=True):

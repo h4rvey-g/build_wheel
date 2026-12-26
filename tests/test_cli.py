@@ -80,6 +80,26 @@ class CliTests(unittest.TestCase):
                 popen.assert_called_once()
             self.assertEqual(RunStore(root).take_decision(), "reject")
 
+    def test_steer_only_queues_nonempty_commands_for_this_live_run(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("build_wheel.cli.launch") as launch:
+            root = Path(directory)
+            make_checked_project(root)
+            store = RunStore(root)
+            command = ["steer", directory, "  redirect build  "]
+            self.assertEqual(main(command), 2)
+            store.save({"status": "running", "run_id": "r1", "started_at": 123})
+            with mock.patch.object(RunStore, "runner_alive", return_value=False):
+                self.assertEqual(main(command), 2)
+            with mock.patch.object(RunStore, "runner_alive", return_value=True):
+                self.assertEqual(main(["steer", directory, "  "]), 2)
+                self.assertEqual(main(command), 0)
+                self.assertEqual(main(["steer", directory, "and verify"]), 0)
+                store.request_stop()
+                self.assertEqual(main(command), 2)
+            self.assertEqual(list(store.take_commands(123)), ["redirect build", "and verify"])
+            self.assertFalse(store.commands_waiting())
+            launch.assert_not_called()
+
     def test_reply_answers_an_unfinished_task_and_continues_a_paused_run(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

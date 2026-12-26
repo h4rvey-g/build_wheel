@@ -111,9 +111,13 @@ Every other role is a compartment:
 
 Paths are project-root-relative; `write` implies `read`; contact edges are
 directed and default-deny. Role names and task ids become folder names, so
-they contain no `/`. The coordinator is the only role that adds tasks, picks
-the role of tasks that have none, and decides how failed or escalated tasks go
-on. Tasks whose dependencies are done run in parallel, up to
+they contain no `/`. The coordinator is the only role that adds tasks, changes
+existing ones, picks the role of tasks that have none, and decides how failed or
+escalated tasks go on. Its changes reach a task's prompt, dependencies, inputs,
+outputs, and a gate's rerun targets, without asking the user. The brief,
+acceptance checks, roles, paths, models, reviews, and gate prompts stay as
+approved, and no change may skip a gate or a reviewed task. So put what the user
+must be able to rely on in those, not only in an ordinary task prompt. Tasks whose dependencies are done run in parallel, up to
 `runtime.parallel` if set; tasks that write a common project path take turns. A role
 reads its inbox only when one of its tasks starts, so a message is sure to be
 read only by a task that depends on the sender's task. Write every ordering the
@@ -190,7 +194,7 @@ Extend the coordinator's role prompt, keeping the preset's duties, with:
 - the confidentiality task: what the secret is, which compartments must not
   learn which parts of it, and which elements must never meet in one
   compartment;
-- the principles it applies whenever it adds a task, writes a retry note or a
+- the principles it applies whenever it adds or changes a task, writes a retry note or a
   message, or routes a result:
   - split by knowledge, as under Splitting work, so each new task means little
     on its own;
@@ -229,8 +233,8 @@ task; an escalation calls the coordinator immediately. Older worker prompts
 that emit `BUILD_WHEEL_BLOCKED` also trigger that decision.
 
 The coordinator assesses the obstacle independently. Resolve it within the
-approved scope and retry with a local note, add a prerequisite and make the
-retry wait for it, reopen a completed task upstream, or stop if the task
+approved scope and retry with a local note, change the task when its own
+definition is the problem, add a prerequisite and make the retry wait for it, reopen a completed task upstream, or stop if the task
 cannot proceed. Failed tasks take the
 same route. Three failed or escalated attempts of one task stop the run.
 
@@ -272,24 +276,27 @@ A blanket plan approval doesn't waive a conflicting requirement.
 Write the draft to `.build_wheel/plan.json`. Run `build-wheel check .`:
 it checks structure and concrete model choices first, then starts a fresh
 read-only auditor outside the task graph. Don't add an auditor task. Read
-the coverage, findings, counterexample and questions in the output or
+the coverage, findings, risks, counterexample and questions in the output or
 `.build_wheel/plan-audit.json`.
 
 - Fix structural errors first (including an unchanged coordinator preset).
   Missing models block the audit. Confirm and save them in this plan;
   the CLI's default model and an unrecorded global choice don't count.
-- **REVISE:** fix the plan, not the requirements. Recheck the whole plan.
+- **REVISE:** fix the plan, not the requirements. For waste, prefer dropping or
+  merging a task over adding one to manage it. Recheck the whole plan.
   After three unsuccessful revisions, show the remaining disagreements
   to the user and stop.
 - **CLARIFY:** ask the user the specific unresolved questions before changing
   the goal or success criteria. Record their answers, revise and recheck.
-- **PASS:** show the user the audited plan for final approval. A failed
+- **PASS:** show the user the audited plan, with every `Audit risk` line, for
+  final approval; fix a risk first when that is cheap, and recheck. A failed
   auditor invocation is never approval. Do not edit audit files or repeat
   an unchanged review to fish for PASS.
 
 Go through the `note:` and `warning:` lines with the user:
 
-- the core roles: confirm the user accepts that each of them sees everything;
+- the core roles: confirm the user accepts that each of them sees everything, and
+  that the coordinator may change tasks during the run within the limits above;
 - project roles in the core: move them into compartments;
 - messages between compartments: route them through the coordinator;
 - a reviewer that sees several compartments: change the reviewer or accept it;
@@ -307,8 +314,12 @@ build-wheel tui .
 
 The other lifecycle commands are `start` (also continues a stopped, failed,
 blocked, or crashed run), `status`, `stop`, `approve` or `reject` for a
-rerun a gate proposed, and `attach` or `reply` to answer a blocked task. Activity logs contain progress and decisions, not raw
-conversations.
+rerun a gate proposed, and `attach` or `reply` to answer a blocked task.
+
+During a run, the user can press `c` or use `build-wheel steer . "instruction"`
+to direct the coordinator without waiting for a blocker. It can change the
+workflow or redirect a task after the current CLI call or by interrupting its
+tools. Project Activity shows the command and response. Keep secrets out.
 
 ## Completion
 

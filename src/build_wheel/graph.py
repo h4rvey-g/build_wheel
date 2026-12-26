@@ -14,17 +14,40 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .activity import RunStore, atomic_json_write
-from .models import PLAN_DIR, Plan, PlanError, Role, Task, ancestors, covers, effective_role, in_dir, interface_problem, is_core, manual_dir, out_dir, report_file, run_order, task_problem
+from .models import (
+    PLAN_DIR,
+    Plan,
+    PlanError,
+    Role,
+    Task,
+    ancestors,
+    apply_changes,
+    change_task,
+    covers,
+    effective_role,
+    in_dir,
+    interface_problem,
+    is_core,
+    lost_checks,
+    manual_dir,
+    out_dir,
+    report_file,
+    run_order,
+    task_problem,
+)
 from .plan import load_plan, plan_path
 from .runner import (
     ASSIGN_PREFIX,
+    CHANGE_PREFIX,
     DECISION_PREFIX,
     PASS_PREFIX,
     RERUN_PREFIX,
     REVIEW_PREFIX,
+    STEER_PREFIX,
     AgentRequest,
     AgentResult,
     AgentRunner,
+    AttemptControl,
     Message,
     first_marker,
     marker_values,
@@ -63,6 +86,15 @@ def _delivered(path: Path) -> bool:
     if path.is_dir():
         return any(item.is_file() for item in path.rglob("*"))
     return path.is_file() and path.stat().st_size > 0
+
+
+def _remove(path: Path) -> None:
+    if not path.is_dir():
+        return path.unlink(missing_ok=True)
+    for folder in (path, *path.rglob("*")):  # producers may hand over read-only trees, and copytree keeps that
+        if folder.is_dir() and not folder.is_symlink():
+            folder.chmod(folder.stat().st_mode | 0o200)
+    shutil.rmtree(path)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -135,6 +167,7 @@ class MessageStore:
 
 RETRY_RULES = (
     'When another role must fix something before the retry, add a task for it and list its id in "after". '
+    f"When the task's own definition is the problem, such as a missing input, also fix it with {CHANGE_PREFIX.strip()}, so it doesn't come back. "
     'When a completed task upstream must run again, for example to act on what the user said, map its id to what it is told in "reopen"; '
     "it and every task after it run again, this one included. "
     "Each worker sees its note and nothing else of this decision, not even your earlier notes, so make it complete: "
@@ -156,12 +189,13 @@ class RunEngine:
         self.runner = runner
         self.run_id = run_id
         self.audit_id: str | None = None
+        self.started_at: float | None = None
         self.store = store or RunStore(project_root)
         self.messages = MessageStore(project_root)
         self.tasks = {task.id: task for task in plan.tasks}
         self.failures: dict[str, int] = {}
-        # each task run: its task, how many new messages it was shown, the iteration it started in, its role instance
-        self.running: dict[Future, tuple[Task, int, int, int]] = {}
+        # each task run: task, unread messages shown, starting iteration, role instance and control signals
+        self.running: dict[Future, tuple[Task, int, int, int, AttemptControl]] = {}
         self.pool: ThreadPoolExecutor | None = None
         self.assignments: dict[str, str] = {}  # task id -> the role the coordinator picked for it
         self.iterations: list[dict] = []  # each rerun: its gate, where it went back to, why, and the tasks it reset
@@ -170,6 +204,7 @@ class RunEngine:
         self.notes: dict[str, list[str]] = {}  # task id -> the coordinator's guidance, oldest first; the worker sees the newest
         self.note_basis: dict[str, str] = {}  # task id -> fingerprint of the task prompt its notes were written for
         self.added_depends: dict[str, list[str]] = {}  # task id -> tasks the coordinator made it wait for
+        self.changed_tasks: dict[str, dict] = {}  # plan task id -> the approved task, and as the coordinator changed it
         self.replies: dict[str, list[str]] = {}  # task id -> a person's answers to its requests for help, oldest first
         self.asked: dict[str, dict] = {}  # task id -> the coordinator session that handed it to a person, and why
 
@@ -183,7 +218,9 @@ class RunEngine:
             task = Task.from_dict(raw_task)
             if task.id not in self.tasks:
                 self.tasks[task.id] = task
+        self.changed_tasks = apply_changes(self.tasks, persisted.get("changed_tasks", {}))
         self.audit_id = persisted.get("audit_id")
+        self.started_at = persisted.get("started_at")
         self.assignments = dict(persisted.get("assignments", {}))
         for task_id, role in self.assignments.items():
             if task_id in self.tasks and self.tasks[task_id].role is None:  # a role written into the plan since wins
@@ -212,6 +249,7 @@ class RunEngine:
                 "status": state.get("status", "unknown"),
                 "run_id": self.run_id,
                 "audit_id": self.audit_id,
+                "started_at": self.started_at,
                 "completed": state.get("completed", []),
                 "pending": state.get("pending", []),
                 "dynamic_tasks": [
@@ -224,6 +262,7 @@ class RunEngine:
                 "notes": self.notes,
                 "note_basis": self.note_basis,
                 "added_depends": self.added_depends,
+                "changed_tasks": self.changed_tasks,
                 "replies": self.replies,
                 "asked": self.asked,
                 "updated_at": time.time(),
@@ -242,11 +281,12 @@ class RunEngine:
 
     def _launch(self, state: GraphState) -> GraphState:
         """Start every task whose dependencies are done, up to runtime.parallel if set, unless it conflicts with a running one."""
-        if state["status"] == "running" and self.store.stop_requested():
-            state["status"] = "stopped"  # start nothing new; the running tasks finish
         if self.proposal and (decision := self.store.take_decision()):
             self._decide(state, decision)
+        self._apply_commands(state)
         self._apply_replies(state)
+        if state["status"] == "running" and self.store.stop_requested():
+            state["status"] = "stopped"  # start nothing new; the running tasks finish
         if state["status"] == "running":
             # A person is working with an agent of these roles, which takes the role's place until they close it.
             attending = {record.get("role") for _, record, live in self.store.attaches() if live}
@@ -280,7 +320,7 @@ class RunEngine:
 
     def _start(self, task: Task) -> None:
         role = effective_role(self.plan.roles[task.role], task)
-        used = {instance for other, _, _, instance in self.running.values() if other.role == task.role}
+        used = {instance for other, _, _, instance, _ in self.running.values() if other.role == task.role}
         instance = min(set(range(1, role.instances + 1)) - used)
         earlier, new = self.messages.for_role(task.role)
         rerun = self._last_reset(task.id)
@@ -305,7 +345,8 @@ class RunEngine:
                 "Redo it from its current inputs and say what changed."
             )
         # Who wrote each part: the system prompt gives only the plan's text the user's authority.
-        origin = "From the approved plan" if any(item.id == task.id for item in self.plan.tasks) else "Added by the coordinator"
+        approved = next((item for item in self.plan.tasks if item.id == task.id), None)
+        origin = "Added by the coordinator" if approved is None else "From the approved plan" if approved.prompt == task.prompt else "Changed by the coordinator"
         prompt = f"{preface}\n\n" if rerun else ""
         prompt += f"{origin}:\n{task.prompt}"
         if self.replies.get(task.id):
@@ -323,7 +364,7 @@ class RunEngine:
         request = replace(request, prompt=prompt_for(request, role, new, earlier, self._inputs(task)))
         self.store.activity.emit("task_started", role=task.role, task=task.id, instance=instance if role.instances > 1 else None)
         work = (lambda: (AgentResult(1, "", problem), [], [])) if problem else (lambda: self._run_task(request, role))
-        self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance)
+        self.running[self.pool.submit(work)] = (self.tasks[task.id], len(new), self._iteration(), instance, request.control)
 
     def _inputs(self, task: Task) -> dict[str, str]:
         """Each input file of the task and what it contains, as its producer declared."""
@@ -347,13 +388,7 @@ class RunEngine:
                 if target.resolve() != target:
                     return f"refusing to replace a linked input: {name}"
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if target.is_dir():
-                    for folder in (target, *target.rglob("*")):  # producers may hand over read-only trees, and copytree keeps that
-                        if folder.is_dir() and not folder.is_symlink():
-                            folder.chmod(folder.stat().st_mode | 0o200)
-                    shutil.rmtree(target)  # a folder copy must not retain files removed upstream
-                else:
-                    target.unlink(missing_ok=True)
+                _remove(target)  # a folder copy must not retain files removed upstream
                 if origin.is_dir():
                     shutil.copytree(origin, target)
                 else:
@@ -361,6 +396,8 @@ class RunEngine:
         return f"inputs missing upstream: {', '.join(missing)}" if missing else None
 
     def _run_agent(self, request: AgentRequest, role: Role) -> AgentResult:
+        if request.control.redirect.is_set():
+            return AgentResult(1, "", "redirected by the coordinator")
         try:
             return self.runner.run(request, role, self.project_root, self.project_root / ".build_wheel")
         except Exception as exc:  # a runner bug must fail this task, not abandon the agents still running in other threads
@@ -427,7 +464,9 @@ class RunEngine:
             # the reviewer sees the deliverables, and nothing else of the worker's cell
             reviewer = replace(reviewer, permissions=replace(reviewer.permissions, read=(*reviewer.permissions.read, out_dir(task.role, task.id))))
             verdict_request = self._request_for(asked, reviewer, asked.prompt, session=self._session(f"{review.by}-review", task.id))
-            verdict_result = self._run_agent(replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [], control=True)), reviewer)
+            verdict_result = self._run_agent(
+                replace(verdict_request, prompt=prompt_for(verdict_request, reviewer, [], [], control=True), control=request.control), reviewer
+            )
             reviews.append(verdict_result)
             if not verdict_result.ok:
                 return ended(verdict_result.exit_code, f"reviewer {review.by} failed in round {round_number}: {verdict_result.error}"), reviews, outputs
@@ -591,6 +630,88 @@ class RunEngine:
             self.store.activity.emit("rerun_rejected", role=self.tasks[gate].role, task=gate, detail=f"kept the results instead of going back to {proposal['from']}")
         self._persist(state)
 
+    def _command_prompt(self, text: str, state: GraphState, active: dict[str, AttemptControl]) -> str:
+        listing = []
+        for task in self.tasks.values():
+            status = "running" if task.id in active else "pending"
+            if task.id in state["completed"]:
+                status = "done"
+            elif task.id in state["blocked"]:
+                status = "held"
+            listing.append(f"- {task.id} ({task.role}, {status}): {_clip(task.prompt, 300)}")
+            if task.review:
+                listing.append(f"  Reviewed by {task.review.by}")
+            if latest := self.notes.get(task.id):
+                listing.append(f"  Guidance: {latest[-1]}")
+        return (
+            f"From the user, a live command for this run:\n{text}\n\n"
+            f"Iteration {self._iteration()}. Current tasks:\n" + "\n".join(listing) + "\n\n"
+            "Answer the user briefly. Act only through final marker lines, never by editing files or signalling processes. "
+            "Check .build_wheel/activity.jsonl for current tool activity if needed. You may add or change tasks as usual. "
+            "Use a task change for a new definition; guidance alone cannot override the plan. "
+            "To redirect a running task or guide a pending one, emit one line per target:\n"
+            f'{STEER_PREFIX}{{"task":"task-id","mode":"after","note":"complete task-local guidance for the worker"}}\n'
+            'Choose "after" to let its current CLI call finish, or "interrupt" to stop that task and its tools now '
+            "when waiting is harmful or wasteful. Either replaces the in-flight result and returns the task to its worker "
+            "with files intact and normal checks, including review. Changing a running task implies after. "
+            "The worker sees only your latest note, not the command; include any still relevant guidance. "
+            "Tell it how to resume from partial files without repeating irreversible actions. "
+            "Do not target done or held tasks, skip approvals, or share unrelated context. "
+            "For a question alone, use no markers. To stop new work and let running tasks finish, emit:\n"
+            f'{DECISION_PREFIX}{{"action":"stop","reason":"why"}}'
+        )
+
+    def _apply_commands(self, state: GraphState) -> None:
+        """Only this scheduler thread applies the coordinator's replies. Workers keep running while it decides."""
+        for text in self.store.take_commands(self.started_at):
+            self.store.activity.emit("user_command", role="user", detail=text)
+            if state["status"] != "running" or self.store.stop_requested() or "coordinator" not in self.plan.roles:
+                self.store.activity.emit("command_failed", detail="the run is stopping or has no coordinator")
+                continue
+            active = {task.id: control for task, *_, control in self.running.values()}
+            asked = Task(f"steer-{uuid.uuid4().hex[:8]}", "coordinator", self._command_prompt(text, state, active))
+            session = f"{self.run_id}-steer"
+            result = self._consult(asked, session)
+            if not result.ok:
+                self.store.activity.emit("command_failed", role="coordinator", detail=result.error or f"exit {result.exit_code}")
+                continue
+            output = result.report.strip() or result.output  # never act on drafts before the final response
+            self.store.activity.emit("coordinator_response", role="coordinator", detail=output or "(no reply)")
+            self._record_messages([output], asked, self.plan.roles["coordinator"])
+            new_tasks, rejected = parse_task_requests(output, "coordinator", tuple(self.plan.roles), set(self.tasks))
+            self._reject(asked, rejected)
+            before = {key: self.tasks[key] for key in active}
+            self._extend_plan(state, new_tasks, output, asked, session)
+            # A new prerequisite (including work added under a running final gate) invalidates the old attempt.
+            modes = {key: "after" for key in active if before[key] != self.tasks[key]}
+            for line, value in marker_values(output, STEER_PREFIX):
+                target = value.get("task") if isinstance(value, dict) else None
+                if not isinstance(target, str) or target not in state["pending"] or target in state["blocked"]:
+                    self._reject(asked, (f"expected a running or pending target: {line}",))
+                    continue
+                mode, note = value.get("mode"), value.get("note")
+                if mode not in ("after", "interrupt") or not isinstance(note, str) or not note.strip():
+                    self._reject(asked, (f"expected after or interrupt and a nonempty note: {line}",))
+                    continue
+                modes[target] = mode
+                self.notes.setdefault(target, []).append(note.strip())
+                self.note_basis[target] = _fingerprint(self.tasks[target].prompt)
+            for target, mode in modes.items():
+                detail = "next start"
+                if control := active.get(target):
+                    detail = "after the current call"
+                    control.redirect.set()
+                    if mode == "interrupt":
+                        control.interrupt.set()
+                        detail = "interrupt requested"
+                self.store.activity.emit("task_steered", role="coordinator", task=target, detail=detail)
+            for line, value in marker_values(output, DECISION_PREFIX):
+                if isinstance(value, dict) and value.get("action") == "stop":
+                    self.store.request_stop()
+                else:
+                    self._reject(asked, (f"only stop is a live run decision: {line}",))
+            self._persist(state)
+
     def _apply_replies(self, state: GraphState) -> None:
         """A person's answers, typed as a reply or written in the coordinator session that asked them (build-wheel attach).
 
@@ -631,7 +752,8 @@ class RunEngine:
     def _input_waiting(self) -> bool:
         """Whether a person answered something the runner can apply without waiting for a running agent."""
         return (
-            self.store.replies_waiting()
+            self.store.commands_waiting()
+            or self.store.replies_waiting()
             or any(not live for _, _, live in self.store.attaches())
             or (self.proposal is not None and self.store.decision_path.exists())
         )
@@ -699,16 +821,24 @@ class RunEngine:
         while not (done := wait(self.running, timeout=1, return_when=FIRST_COMPLETED).done):
             if self._input_waiting():
                 return state  # launch applies it; agents keep running, and a later collect records them
+        if self.store.commands_waiting():
+            return state  # let a command received during the attempt act before its result is committed
         future = next(iter(done))
-        task, shown, started_in, _ = self.running.pop(future)
+        task, shown, started_in, _, control = self.running.pop(future)
         task_id, role = task.id, effective_role(self.plan.roles[task.role], task)
-        result, reviews, rounds = future.result()
+        if task != self.tasks[task_id]:
+            self._withdraw_inputs(task, self.tasks[task_id])
         if self.reset_at.get(task_id, 0) > started_in:
             # A rerun reset it while it ran, so this result belongs to an iteration that no longer counts.
             self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="a rerun reset it while it ran")
             self._set_aside(task_id)
             self._persist(state)
             return state
+        if control.redirect.is_set():
+            # Still pending. No stale report, messages, gate verdict or failed attempt counts, even if it finished during the decision.
+            self.store.activity.emit("task_superseded", role=task.role, task=task_id, detail="redirected by the coordinator")
+            return state
+        result, reviews, rounds = future.result()
         if result.report.strip():
             report = self.project_root / report_file(task_id)
             report.parent.mkdir(parents=True, exist_ok=True)
@@ -729,10 +859,12 @@ class RunEngine:
             if bool(rerun) == bool(passed):
                 problem = f"gate gave {'both' if rerun else 'neither'} {PASS_PREFIX.strip()} and {RERUN_PREFIX.strip()}; it needs exactly one, on its own line"
             elif rerun:
+                self._extend_plan(state, (), result.output, task, self._session(task.role, task_id))  # may widen this gate's own targets
                 target, reason = rerun["from"], str(rerun.get("reason") or "").strip() or "no reason given"
                 note = str(rerun.get("note") or "").strip()
-                if target not in task.gate.may_rerun_from or target not in ancestors(self.tasks.values()).get(task_id, ()):
-                    problem = f"rerun target {target!r} is not one of {list(task.gate.may_rerun_from)} upstream of {task_id!r}"
+                allowed = self.tasks[task_id].gate.may_rerun_from
+                if target not in allowed or target not in ancestors(self.tasks.values()).get(task_id, ()):
+                    problem = f"rerun target {target!r} is not one of {list(allowed)} upstream of {task_id!r}"
             if problem:
                 result, rerun = AgentResult(1, result.output, problem), None
         if result.ok or blocked or escalated:
@@ -754,11 +886,8 @@ class RunEngine:
         elif result.ok and not escalated:
             new_tasks, rejected = parse_task_requests(result.output, task.role, tuple(self.plan.roles), set(self.tasks))
             self._reject(task, rejected)
-            self._add_tasks(
-                state,
-                [replace(item, depends_on=item.depends_on if task.id in item.depends_on else (*item.depends_on, task.id)) for item in new_tasks],
-                task,
-            )
+            new_tasks = tuple(replace(item, depends_on=tuple(dict.fromkeys((*item.depends_on, task.id)))) for item in new_tasks)
+            self._extend_plan(state, new_tasks, result.output, task, self._session(task.role, task_id))
             state.setdefault("completed", []).append(task_id)
             state["pending"] = [item for item in state.get("pending", []) if item != task_id]
             detail = f"passed: {passed['reason']}" if passed else ""
@@ -806,12 +935,81 @@ class RunEngine:
                     self.added_depends[gate] = list(dict.fromkeys((*self.added_depends.get(gate, []), task.id)))
                     self.tasks[gate] = replace(self.tasks[gate], depends_on=tuple(dict.fromkeys((*self.tasks[gate].depends_on, task.id))))
 
-    def _ask(self, asked: Task, session: str, default: dict | None) -> tuple[AgentResult, tuple[Task, ...], dict | None]:
-        """Run a coordinator control task: its result, the tasks it adds, and its decision, or `default` without one."""
+    def _extend_plan(self, state: GraphState, new_tasks: tuple[Task, ...], output: str, by: Task, session: str) -> None:
+        """Add the tasks in a reply, then apply its changes to existing ones, which may take the added tasks' outputs.
+
+        The coordinator gets one more turn to correct rejected changes: work repeated on an unchanged plan costs far more."""
+        self._add_tasks(state, list(new_tasks), by)
+        if by.role != "coordinator":
+            self._reject(by, tuple(f"only the coordinator can change tasks: {line}" for line, _ in marker_values(output, CHANGE_PREFIX)))
+            return
+        if not (problem := self._change_tasks(output)):
+            return
+        prompt = (
+            f"None of your {CHANGE_PREFIX.strip()} lines took effect: {problem}\n"
+            "Emit all the changes you still want again, corrected, or none to go on without them. The rest of your reply stands; do not repeat it."
+        )
+        fixed = self._consult(Task(by.id, "coordinator", prompt), session)
+        if again := self._change_tasks(fixed.output) if fixed.ok else problem:
+            self._reject(by, (f"plan change dropped: {again}",))
+
+    def _change_tasks(self, output: str) -> str | None:
+        """Apply the change lines in a coordinator's reply, all or none: why they can't apply, or None.
+
+        They live in the run state, over the approved plan.json, which stays as audited."""
+        tasks, reasons = dict(self.tasks), {}
+        try:
+            for line, value in marker_values(output, CHANGE_PREFIX):
+                task_id = value.get("id") if isinstance(value, dict) else None
+                if not isinstance(task_id, str) or task_id not in tasks:
+                    return f"not a JSON object with the id of an existing task: {line}"
+                tasks[task_id] = change_task(tasks[task_id], {key: item for key, item in value.items() if key not in ("id", "reason")})
+                reasons[task_id] = str(value.get("reason") or "").strip() or "no reason given"
+            if not reasons:
+                return None
+            Plan.from_dict({**self.plan.to_dict(), "tasks": [task.to_dict() for task in tasks.values()]})  # the plan's own rules
+        except PlanError as exc:
+            return str(exc)
+        approved = {task.id: task for task in self.plan.tasks}
+        if lost := lost_checks(self.tasks, tasks, set(approved)):
+            return "; ".join(lost)
+        running = {task.id for task, *_ in self.running.values()}
+        for task_id, reason in reasons.items():
+            old, new = self.tasks[task_id], tasks[task_id]
+            if new.prompt != old.prompt:
+                self._drop_notes(task_id)  # guidance for the old wording
+            if task_id in self.added_depends:
+                self.added_depends[task_id] = [item for item in self.added_depends[task_id] if item in new.depends_on]
+            if task_id in approved:  # a task the coordinator added is saved whole already
+                self.changed_tasks[task_id] = {"approved": approved[task_id].to_dict(), "task": new.to_dict()}
+            if task_id not in running:  # a running one may still need them; collect withdraws them on exit
+                self._withdraw_inputs(old, new)
+            fields = [key for key, item in new.to_dict().items() if item != old.to_dict().get(key)]
+            self.store.activity.emit("task_changed", role="coordinator", task=task_id, detail=f"{', '.join(fields) or 'nothing'}: {reason}")
+        self.tasks = tasks
+        return None
+
+    def _withdraw_inputs(self, old: Task, new: Task) -> None:
+        """Remove inputs no longer assigned before another attempt can see them."""
+        if old.role is None:
+            return
+        inbox = self.project_root.resolve() / in_dir(old.role, old.id)
+        kept = {name for names in new.inputs.values() for name in names}
+        for name in {name for names in old.inputs.values() for name in names} - kept:
+            target = inbox / name
+            if target.resolve() == target:
+                _remove(target)
+
+    def _consult(self, asked: Task, session: str) -> AgentResult:
+        """One turn of a coordinator control task in `session`."""
         role = effective_role(self.plan.roles["coordinator"], asked)
         request = self._request_for(asked, role, asked.prompt, session=session)
-        result = self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
-        self._record_messages([result.output], asked, role)
+        return self._run_agent(replace(request, prompt=prompt_for(request, role, [], [], control=True)), role)
+
+    def _ask(self, asked: Task, session: str, default: dict | None) -> tuple[AgentResult, tuple[Task, ...], dict | None]:
+        """Run a coordinator control task: its result, the tasks it adds, and its decision, or `default` without one."""
+        result = self._consult(asked, session)
+        self._record_messages([result.output], asked, self.plan.roles["coordinator"])
         if not result.ok:
             return result, (), default
         new_tasks, rejected = parse_task_requests(result.output, "coordinator", tuple(self.plan.roles), set(self.tasks))
@@ -843,10 +1041,11 @@ class RunEngine:
         )
         asked = Task(f"challenge-{failed.id}", "coordinator", prompt)
         self.store.activity.emit("decision_challenged", role="coordinator", task=failed.id, detail=reason)
-        _, new_tasks, second = self._ask(asked, f"{self.run_id}-coordinator-challenge-{uuid.uuid4().hex[:8]}", None)
+        session = f"{self.run_id}-coordinator-challenge-{uuid.uuid4().hex[:8]}"
+        result, new_tasks, second = self._ask(asked, session, None)
         if not (second and second["action"] == "retry"):
             return decision  # a failed or unclear second look keeps the handoff, so a person is never skipped by mistake
-        self._add_tasks(state, list(new_tasks), asked)
+        self._extend_plan(state, new_tasks, result.output, asked, session)
         return second
 
     def _situation(self, failed: Task, failure: str, state: GraphState) -> str:
@@ -952,7 +1151,7 @@ class RunEngine:
             self.store.activity.emit("decision_failed", role="coordinator", task=failed.id, detail=result.error)
             self._persist(state)
             return state
-        self._add_tasks(state, list(new_tasks), asked)
+        self._extend_plan(state, new_tasks, result.output, asked, session)
         if decision["action"] == "human":
             decision = self._challenge(state, failed, situation, decision)
         if decision["action"] == "human":  # the person answers this session, which knows the whole situation
@@ -977,13 +1176,15 @@ class RunEngine:
         result, new_tasks, decision = self._ask(asked, asked_by["session"], {"action": "retry"})
         if not result.ok:  # the user's words still reach the worker, as a typed reply always did
             self.store.activity.emit("decision_failed", role="coordinator", task=failed.id, detail=result.error)
-        self._add_tasks(state, list(new_tasks), asked)
+        else:
+            self._extend_plan(state, new_tasks, result.output, asked, asked_by["session"])
         if decision["action"] == "human":
             self.asked[failed.id] = {**asked_by, "reason": str(decision.get("reason") or "").strip() or asked_by.get("reason", "")}
         self._apply_decision(state, failed, asked, decision, asked_by.get("reason", ""))
 
     def _apply_decision(self, state: GraphState, failed: Task, asked: Task, decision: dict, failure: str) -> None:
         """Stop the run, hold `failed` for a person, or retry it, after any prerequisite and with any upstream task reopened."""
+        failed = self.tasks[failed.id]  # as the decision may have changed it
         text = {key: str(decision.get(key) or "").strip() for key in ("note", "reason")}
         if decision["action"] == "stop":
             state["status"] = "failed"
@@ -1023,6 +1224,8 @@ class RunEngine:
     def _finish(self, state: GraphState) -> GraphState:
         state["current"] = None
         self._persist(state)
+        for _ in self.store.take_commands(self.started_at):
+            self.store.activity.emit("command_failed", detail="run ended before the coordinator could take the command")
         self.store.activity.emit("run_finished", detail=state.get("status", "unknown"))
         self.store.clear_stop()
         return state

@@ -231,6 +231,36 @@ class Task:
         }
 
 
+CHANGEABLE = ("prompt", "depends_on", "inputs", "outputs", "may_rerun_from")
+
+
+def change_task(task: Task, fields: dict[str, Any]) -> Task:
+    """`task` with these fields replaced. Who does it, its paths and its checks stay as the user approved them."""
+    if not fields or set(fields) - set(CHANGEABLE):
+        raise PlanError(f"task {task.id!r}: a change replaces one or more of {', '.join(CHANGEABLE)}, not {sorted(fields)}")
+    if task.gate and "prompt" in fields:
+        raise PlanError(f"task {task.id!r} is a gate, so its prompt stays as approved")
+    entry = {**task.to_dict(), **fields}
+    if "may_rerun_from" in entry:
+        if not task.gate:
+            raise PlanError(f"task {task.id!r} has no gate")
+        entry["gate"] = {**entry["gate"], "may_rerun_from": entry.pop("may_rerun_from")}
+    return Task.from_dict(entry)
+
+
+def apply_changes(tasks: dict[str, Task], records: dict[str, dict]) -> dict[str, dict]:
+    """Put the coordinator's saved changes over the approved tasks, in place, and return the ones that still hold.
+
+    A change is void once the user rewrote its task in the plan, or removed a task it waits for."""
+    held = {
+        task_id: record
+        for task_id, record in records.items()
+        if task_id in tasks and tasks[task_id].to_dict() == record["approved"] and set(record["task"]["depends_on"]) <= set(tasks)
+    }
+    tasks.update({task_id: Task.from_dict(record["task"]) for task_id, record in held.items()})
+    return held
+
+
 def output_name(task_id: str, name: Any) -> str:
     """An output's path inside its task's out folder."""
     if not isinstance(name, str) or rooted_path(name) == ".":
@@ -281,6 +311,19 @@ def effective_role(role: Role, task: Task) -> Role:
     write = tuple(dict.fromkeys((*(task.write or role.permissions.write), own)))
     permissions = Permissions(tuple(dict.fromkeys((*role.permissions.read, *write))), write, role.permissions.contact)
     return replace(role, permissions=permissions)
+
+
+def lost_checks(old: dict[str, Task], new: dict[str, Task], planned: set[str]) -> list[str]:
+    """What tasks waited for in `old` and no longer do in `new`, where that skips a check: a gate or reviewed work, and
+    anything at all for a gate after every `planned` task, whose verdict covers the whole run."""
+    before, after = ancestors(old.values()), ancestors(new.values())
+    checks = {task.id for task in old.values() if task.gate or task.review}
+    lost = []
+    for task_id, task in old.items():
+        upstream = before.get(task_id, set())
+        final = task.gate and upstream >= planned - {task_id}
+        lost += [f"{task_id!r} no longer waits for {item!r}" for item in sorted((upstream if final else upstream & checks) - after.get(task_id, set()))]
+    return lost
 
 
 def run_order(tasks: Iterable[Task]) -> list[Task]:

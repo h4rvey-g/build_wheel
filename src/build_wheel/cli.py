@@ -164,6 +164,23 @@ def decide(root: Path, decision: str) -> str:
     return f"{done}; continued {run_id}"
 
 
+def steer(root: Path, text: str) -> str:
+    """Send a live instruction to the coordinator, never start or resume a run."""
+    store = RunStore(root)
+    state = store.load()
+    if not text.strip():
+        raise LaunchError("enter a command for the coordinator")
+    if state.get("status") != "running" or store.stop_requested() or not store.runner_alive():
+        raise LaunchError("no active run accepting commands")
+    if "coordinator" not in load_plan(plan_path(root)).roles:
+        raise LaunchError("this plan has no coordinator")
+    path = store.command(text.strip(), state.get("started_at"))
+    if store.load().get("status") != "running" and path.exists():
+        path.unlink(missing_ok=True)
+        raise LaunchError("the run ended before the coordinator could take the command")
+    return "queued for the coordinator; see project Activity for the response"
+
+
 def reply(root: Path, task: str, text: str) -> str:
     """Answer a blocked task. The coordinator that asked decides how it goes on, and its next attempts read the reply;
     a live run applies it at once, a paused one continues."""
@@ -177,6 +194,15 @@ def reply(root: Path, task: str, text: str) -> str:
         return f"replied to {task}; it starts again shortly"
     run_id, _ = launch(root)
     return f"replied to {task}; continued {run_id}"
+
+
+def cmd_steer(root: Path, text: str) -> int:
+    try:
+        print(steer(root, text))
+    except (LaunchError, OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0
 
 
 def cmd_attach(root: Path, task: str) -> int:
@@ -297,6 +323,9 @@ def parser() -> argparse.ArgumentParser:
         command = sub.add_parser(name, aliases=aliases)
         command.add_argument("project", nargs="?", default=".")
         command.set_defaults(function=function)
+    instruction = sub.add_parser("steer", help="give the coordinator a command during a run")
+    instruction.add_argument("project")
+    instruction.add_argument("text")
     answer = sub.add_parser("reply", help="answer a blocked task and let it go on")
     answer.add_argument("project")
     answer.add_argument("task")
@@ -316,6 +345,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "install-skills":
             return args.function(args.target_dir, args.force)
+        if args.command == "steer":
+            return cmd_steer(project_path(args.project), args.text)
         if args.command == "reply":
             return cmd_reply(project_path(args.project), args.task, args.text)
         if args.command == "attach":

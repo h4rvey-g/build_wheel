@@ -48,6 +48,8 @@ def _validate(report: dict, plan: Plan) -> None:
     rows, issues, questions = report["coverage"], report.get("findings"), report.get("questions")
     if not _rows(rows, "requirement", "status", "evidence") or not _rows(issues, "requirement", "location", "problem", "required_action"):
         raise PlanError("invalid plan audit coverage or findings")
+    if not _rows(report.get("risks", []), "location", "problem", "tell_user"):  # audits before risks existed have none
+        raise PlanError("invalid plan audit risks")
     task_ids = {task.id for task in plan.tasks}
     for row in rows:
         tasks = row.get("tasks")
@@ -70,6 +72,18 @@ def _validate(report: dict, plan: Plan) -> None:
             raise PlanError("plan audit PASS must cite the tasks that implement the requirements")
     elif not (verdict == "REVISE" and issues and not questions or verdict == "CLARIFY" and questions):
         raise PlanError("plan audit needs PASS, REVISE with findings, or CLARIFY with questions")
+
+
+def _decision(reply: str, plan: Plan) -> dict:
+    """The auditor's report from its final reply. A remark beside it is harmless; a second decision isn't."""
+    markers = list(marker_values(reply, MARKER))
+    if len(markers) != 1:
+        raise PlanError(f"expected exactly one {MARKER.strip()} decision in the final reply")
+    report = markers[0][1]
+    if report is None:
+        raise PlanError("the plan audit decision isn't valid JSON, maybe cut off at the model's output limit")
+    _validate(report, plan)
+    return report
 
 
 def _snapshot(data: dict) -> bytes:
@@ -121,17 +135,23 @@ def run_audit(root: Path, plan: Plan) -> None:
     )
     runner = SubprocessRunner(cli, audit_id)
     try:
-        result = runner.run(request, role, root, history)
+        for last in (False, True):  # a reply in the wrong form gets one more turn, in the same session on pi
+            result = runner.run(request, role, root, history)
+            if not result.ok:
+                raise PlanError(f"plan auditor failed (exit {result.exit_code}): {result.error}")
+            try:
+                report = _decision(result.report or result.output, plan)
+                break
+            except PlanError as exc:
+                if last:
+                    raise
+                request = replace(
+                    request,
+                    prompt=f"{prompt}\n\nYour reply could not be used: {exc}. Keep your assessment, and reply again in exactly the required form, "
+                    "more briefly if it was cut off.",
+                )
     finally:
         runner.clean_scratch()
-    if not result.ok:
-        raise PlanError(f"plan auditor failed (exit {result.exit_code}): {result.error}")
-    reply = (result.report or result.output).strip()
-    markers = list(marker_values(reply, MARKER))
-    if len(markers) != 1 or len(reply.splitlines()) != 1:
-        raise PlanError(f"expected exactly one {MARKER.strip()} decision in the final reply")
-    report = markers[0][1]
-    _validate(report, plan)
     record = _snapshot(
         {
             **report,
@@ -183,10 +203,12 @@ def audit_findings(root: Path, plan: Plan) -> list[tuple[str, str]]:
     lines = [("note" if verdict == "PASS" else "error", f"Plan audit {verdict}: {audit['summary']}")]
     for row in audit["coverage"]:
         tasks = ", ".join(row["tasks"]) or "—"
-        lines.append(("note", f"[{row['status']}] {row['requirement']} → {tasks}: {row['evidence']}"))
+        lines.append(("note" if row["status"] == "covered" else "warning", f"[{row['status']}] {row['requirement']} → {tasks}: {row['evidence']}"))
     for issue in audit["findings"]:
-        lines.append(("note", f"{issue['location']} ({issue['requirement']}): {issue['problem']} → {issue['required_action']}"))
+        lines.append(("warning", f"{issue['location']} ({issue['requirement']}): {issue['problem']} → {issue['required_action']}"))
+    for risk in audit.get("risks", []):
+        lines.append(("warning", f"Audit risk, {risk['location']}: {risk['problem']} → {risk['tell_user']}"))
     if audit["counterexample"]:
-        lines.append(("note", f"Counterexample: {audit['counterexample']}"))
-    lines.extend(("note", f"Ask the user: {q}") for q in audit["questions"])
+        lines.append(("warning", f"Counterexample: {audit['counterexample']}"))
+    lines.extend(("warning", f"Ask the user: {q}") for q in audit["questions"])
     return lines

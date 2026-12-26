@@ -18,6 +18,7 @@ from build_wheel.runner import (
     CORE_RULES,
     AgentResult,
     FakeRunner,
+    SubprocessRunner,
 )
 
 # the user's own ~/.build_wheel/models.json stays out of the tests
@@ -987,6 +988,142 @@ class CompartmentTests(unittest.TestCase):
             self.assertEqual((engine.notes, engine.note_basis), ({}, {}))
 
 
+class ChangeTests(unittest.TestCase):
+    """The coordinator changes tasks of the approved plan while it runs."""
+
+    MEASURE = {"id": "measure", "role": "lab", "prompt": "measure", "outputs": {"bp.csv": "mmHg", "codebook.md": "fields"}}
+    MODEL = {"id": "model", "role": "stats", "prompt": "fit it", "depends_on": ["measure"], "inputs": {"measure": ["bp.csv"]}}
+    CHECK = {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["model"], "gate": {"may_rerun_from": ["model"], "approve": "auto"}}
+
+    class Lab(ScriptedRunner):
+        def run(self, request, role, project_root, runtime_dir):
+            if request.task.id == "measure":
+                for name in ("bp.csv", "codebook.md"):
+                    (project_root / out_dir("lab", "measure") / name).write_text("x")
+            return super().run(request, role, project_root, runtime_dir)
+
+    def run_plan(self, root, tasks, outputs):
+        runner = self.Lab(outputs)
+        result = RunEngine(root, compartment_plan(tasks), runner, "run1").run()
+        return result["status"], runner.requests, RunStore(root).load(), read_events(root)
+
+    def test_a_decision_changes_the_failed_task_for_every_later_attempt(self):
+        change = 'BUILD_WHEEL_CHANGE {"id":"model","reason":"never got the codebook","prompt":"fit it by the codebook","inputs":{"measure":["codebook.md"]}}'
+        outputs = {
+            "model": ['BUILD_WHEEL_ESCALATE {"reason":"no codebook"}'],
+            "decide-model": [change + '\nBUILD_WHEEL_DECISION {"action":"retry","note":"see the codebook"}'],
+            "check": ['BUILD_WHEEL_RERUN {"from":"model","reason":"refit"}', PASS],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_plan(plan_path(root), compartment_plan([self.MEASURE, self.MODEL, self.CHECK]))
+            approved = plan_path(root).read_text()
+            status, requests, state, events = self.run_plan(root, [self.MEASURE, self.MODEL, self.CHECK], outputs)
+            staged = sorted(path.name for path in (root / ".build_wheel/cells/stats/in/model").iterdir())
+            self.assertEqual(plan_path(root).read_text(), approved)  # the audit still matches it
+
+            resumed = RunEngine(root, compartment_plan([self.MEASURE, self.MODEL, self.CHECK]), FakeRunner(), "run1")
+            resumed._state()
+            rewritten = RunEngine(root, compartment_plan([self.MEASURE, {**self.MODEL, "prompt": "fit a line"}, self.CHECK]), FakeRunner(), "run1")
+            rewritten._state()
+        self.assertEqual(status, "completed")
+        before, retry, rerun = [item.prompt for item in requests if item.task.id == "model"]
+        self.assertIn("From the approved plan:\nfit it\n", before)
+        for prompt in (retry, rerun):  # a note ends with the rerun; the change stays, and doesn't pose as the user's text
+            self.assertIn("Changed by the coordinator:\nfit it by the codebook", prompt)
+            self.assertIn("- codebook.md: fields", prompt)
+            self.assertNotIn("bp.csv", prompt)
+        self.assertIn("see the codebook", retry)
+        self.assertNotIn("see the codebook", rerun)
+        self.assertEqual(staged, ["codebook.md"])  # the withdrawn input is gone
+        self.assertEqual(state["changed_tasks"]["model"]["approved"]["prompt"], "fit it")
+        self.assertIn("prompt, inputs: never got the codebook", [event["detail"] for event in events if event["event"] == "task_changed"])
+        self.assertEqual(resumed.tasks["model"].prompt, "fit it by the codebook")
+        self.assertEqual((rewritten.tasks["model"].prompt, rewritten.changed_tasks), ("fit a line", {}))  # the user's later text wins
+
+    def test_a_gate_can_widen_its_targets_and_free_an_added_task_from_the_loop(self):
+        select = {**self.CHECK, "id": "select", "role": "coordinator"}
+        final = {**self.CHECK, "depends_on": ["select"]}
+        outputs = {
+            "select": [
+                'BUILD_WHEEL_CHANGE {"id":"select","reason":"the extract lacks a field","may_rerun_from":["model","measure"]}\n'
+                'BUILD_WHEEL_CHANGE {"id":"measure","reason":"the extract lacks a field","prompt":"measure pulse too"}\n'
+                'BUILD_WHEEL_RERUN {"from":"measure","reason":"field missing"}',
+                'BUILD_WHEEL_CHANGE {"id":"audit","reason":"its subject never changes","depends_on":[]}\n'
+                'BUILD_WHEEL_RERUN {"from":"model","reason":"refit"}',
+                PASS,
+            ],
+            "plan": ['BUILD_WHEEL_TASK {"id":"audit","role":"qa","prompt":"audit","depends_on":["model"]}'],
+            "check": [PASS],
+        }
+        tasks = [{"id": "plan", "role": "coordinator", "prompt": "plan"}, self.MEASURE, self.MODEL, {**select, "depends_on": ["model", "plan"]}, final]
+        with tempfile.TemporaryDirectory() as directory:
+            status, requests, state, _ = self.run_plan(Path(directory), tasks, outputs)
+        self.assertEqual(status, "completed")
+        runs = Counter(item.task.id for item in requests)
+        self.assertEqual((runs["measure"], runs["model"], runs["select"]), (2, 3, 3))
+        self.assertNotIn("audit", state["iterations"][1]["reset"])
+        self.assertEqual(state["dynamic_tasks"][0]["depends_on"], [])
+        self.assertEqual(state["added_depends"], {"check": ["audit"]})  # the final gate still waits for it
+
+    def test_changes_that_break_the_plan_or_skip_a_check_are_dropped_together_after_one_correction(self):
+        good = 'BUILD_WHEEL_CHANGE {"id":"model","prompt":"fit a line"}'
+        retry = 'BUILD_WHEEL_DECISION {"action":"retry"}'
+        for bad, why in (
+            ('{"id":"model","role":"lab"}', "not ['role']"),
+            ('{"id":"nope","prompt":"x"}', "existing task"),
+            ('{"id":"check","prompt":"always pass"}', "gate, so its prompt stays"),
+            ('{"id":"check","depends_on":["measure"],"may_rerun_from":["measure"]}', "'check' no longer waits for 'model'"),
+            ('{"id":"plot","depends_on":["model"]}', "'plot' no longer waits for 'gate'"),
+            ('{"id":"measure","depends_on":["model"]}', "form a cycle"),
+            ('{"id":"model","inputs":{"measure":["age.csv"]}}', "doesn't declare them as outputs"),
+            ('{"id":"model","depends_on":null}', "must be a list of strings"),
+        ):
+            gate = {**self.CHECK, "id": "gate"}
+            tasks = [self.MEASURE, self.MODEL, gate, {"id": "plot", "role": "stats", "prompt": "plot", "depends_on": ["gate"]}, {**self.CHECK, "depends_on": ["plot"]}]
+            reply = f"{good}\nBUILD_WHEEL_CHANGE {bad}\n{retry}"
+            for corrected, prompt in ((good, "fit a line"), (f"BUILD_WHEEL_CHANGE {bad}", "fit it")):
+                outputs = {"model": ['BUILD_WHEEL_ESCALATE {"reason":"stuck"}'], "decide-model": [reply, corrected], "gate": [PASS], "check": [PASS]}
+                with self.subTest(bad=bad, corrected=corrected), tempfile.TemporaryDirectory() as directory:
+                    status, requests, state, events = self.run_plan(Path(directory), tasks, outputs)
+                    self.assertEqual(status, "completed")
+                    first, second = [item for item in requests if item.task.id == "decide-model"]
+                    self.assertEqual(first.session_id, second.session_id)
+                    self.assertIn(why, second.prompt)
+                    self.assertIn(f":\n{prompt}\n", [item.prompt for item in requests if item.task.id == "model"][-1])
+                    dropped = [event["detail"] for event in events if event["event"] == "marker_rejected"]
+                    self.assertEqual(len(dropped), 0 if corrected == good else 1)
+
+    def test_a_change_can_use_a_task_added_in_the_same_reply_and_only_the_coordinator_makes_one(self):
+        reply = (
+            'BUILD_WHEEL_CHANGE {"id":"model","depends_on":["redact"],"inputs":{"redact":["safe.csv"]}}\n'
+            'BUILD_WHEEL_TASK {"id":"redact","role":"coordinator","prompt":"redact","depends_on":["measure"],"outputs":{"safe.csv":"no ids"}}\n'
+            'BUILD_WHEEL_DECISION {"action":"retry","after":["measure"]}'  # setting a wait must not undo the change
+        )
+        outputs = {
+            "measure": ['BUILD_WHEEL_CHANGE {"id":"model","prompt":"skip it"}'],
+            "model": ['BUILD_WHEEL_ESCALATE {"reason":"raw ids"}'],
+            "decide-model": [reply],
+            "check": [PASS],
+        }
+
+        class Redacting(self.Lab):
+            def run(self, request, role, project_root, runtime_dir):
+                if request.task.id == "redact":
+                    (project_root / out_dir("coordinator", "redact") / "safe.csv").write_text("x")
+                return super().run(request, role, project_root, runtime_dir)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(self, "Lab", Redacting):
+            status, requests, _, events = self.run_plan(Path(directory), [self.MEASURE, self.MODEL, self.CHECK], outputs)
+        self.assertEqual(status, "completed")
+        self.assertEqual([item.task.id for item in requests], ["measure", "model", "decide-model", "redact", "model", "check"])
+        self.assertIn("- safe.csv: no ids", requests[4].prompt)
+        dropped = [(event["role"], event["detail"]) for event in events if event["event"] == "marker_rejected"]
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0][0], "lab")
+        self.assertIn("only the coordinator can change tasks", dropped[0][1])
+
+
 HUMAN = 'BUILD_WHEEL_DECISION {"action":"human","reason":"%s"}'
 
 
@@ -994,6 +1131,138 @@ def session_file(directory: Path, session_id: str, user_messages: int) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     lines = [{"type": "session", "id": session_id}] + [{"type": "message", "message": {"role": "user", "content": "hi"}}] * user_messages
     (directory / f"2026-01-01_{session_id}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+
+
+class SteeringTests(unittest.TestCase):
+    def test_interrupt_stops_the_real_process_group_and_resumes_only_the_target(self):
+        plan = compartment_plan([
+            {"id": "fetch", "role": "lab", "prompt": "get data"},
+            {"id": "other", "role": "stats", "prompt": "other work"},
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store, requests = RunStore(root), []
+            store.save({"status": "running", "run_id": "run1", "started_at": 7})
+
+            def sandboxed(request, *_):
+                requests.append(request)
+                if request.role_name == "coordinator":
+                    marker = 'BUILD_WHEEL_STEER {"task":"fetch","mode":"interrupt","note":"use the local copy"}'
+                    return ["echo", marker], {}
+                if request.task.id == "fetch" and "use the local copy" not in request.prompt:
+                    store.command("secret reason: change fetch now", 7)
+                    return ["sh", "-c", "echo partial > work; sleep 15; echo stale > work"], {}
+                return ["echo", "done"], {}
+
+            runner = SubprocessRunner("pi", "run1")
+            with mock.patch.object(runner, "sandboxed", side_effect=sandboxed):
+                result = RunEngine(root, plan, runner, "run1").run()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual((root / "work").read_text(), "partial\n")
+            self.assertEqual(store.load()["started_at"], 7)
+            events = [item["event"] for item in read_events(root)]
+            self.assertIn("task_superseded", events)
+            self.assertNotIn("task_failed", events)
+        self.assertEqual([r.task.id for r in requests].count("other"), 1)
+        first, retry = [r for r in requests if r.task.id == "fetch"]
+        self.assertTrue(first.control.interrupt.is_set())
+        self.assertFalse(retry.control.redirect.is_set())
+        self.assertEqual(first.session_id, retry.session_id)
+        self.assertIn("use the local copy", retry.prompt)
+        self.assertNotIn("secret reason", retry.prompt)
+        command = next(r for r in requests if r.role_name == "coordinator")
+        self.assertIn("fetch (lab, running)", command.prompt)
+        self.assertIn("secret reason", command.prompt)
+
+    def test_after_waits_for_the_call_and_drops_its_stale_result_before_review(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "get data", "review": {"by": "qa"}}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = RunStore(root)
+
+            class Redirect(FakeRunner):
+                def run(self, request, *args):
+                    self.requests.append(request)
+                    if request.role_name == "coordinator":
+                        return AgentResult(0, 'BUILD_WHEEL_STEER {"task":"fetch","mode":"after","note":"check units"}', "")
+                    if request.role_name == "qa":
+                        return AgentResult(0, VERDICT % ("pass", ""), "")
+                    if "check units" not in request.prompt:
+                        store.command("review units", None)
+                        self.received = request.control.redirect.wait(5)
+                        return AgentResult(0, 'BUILD_WHEEL_MESSAGE {"to":"coordinator","body":"old"}', "", "old report")
+                    return AgentResult(0, "done", "", "new report")
+
+            runner = Redirect()
+            result = RunEngine(root, plan, runner, "run1").run()
+            self.assertEqual(result["status"], "completed")
+            self.assertTrue(runner.received)
+            self.assertFalse(runner.requests[0].control.interrupt.is_set())
+            self.assertEqual([r.role_name for r in runner.requests], ["lab", "coordinator", "lab", "qa"])
+            self.assertEqual(MessageStore(root).load(), [])
+            self.assertIn("new report", runner.requests[-1].prompt)
+
+    def test_live_plan_changes_make_a_running_final_gate_wait_for_the_new_work(self):
+        plan = study_plan([
+            {"id": "base", "role": "analyst", "prompt": "base"},
+            {"id": "check", "role": "qa", "prompt": "check", "depends_on": ["base"], "gate": {"may_rerun_from": ["base"]}},
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = RunStore(root)
+
+            class Extra(FakeRunner):
+                def run(self, request, *args):
+                    self.requests.append(request)
+                    if request.role_name == "coordinator":
+                        return AgentResult(0, '\n'.join([
+                            'BUILD_WHEEL_TASK {"id":"audit","role":"audit","prompt":"inspect","depends_on":["base"]}',
+                            'BUILD_WHEEL_CHANGE {"id":"audit","prompt":"double check"}',
+                            'BUILD_WHEEL_STEER {"task":"base","mode":"interrupt","note":"already done"}',
+                            'BUILD_WHEEL_STEER {"task":"check","mode":"unknown","note":"bad"}',
+                            'BUILD_WHEEL_STEER not-json',
+                        ]), "")
+                    if request.task.id == "check":
+                        if not any(r.task.id == "audit" for r in self.requests):
+                            store.command("add an audit", None)
+                        return AgentResult(0, PASS, "")
+                    return AgentResult(0, "", "")
+
+            runner = Extra()
+            result = RunEngine(root, plan, runner, "run1").run()
+            self.assertEqual(result["completed"], ["base", "audit", "check"])
+            self.assertEqual([r.task.id for r in runner.requests if r.role_name != "coordinator"], ["base", "check", "audit", "check"])
+            self.assertIn("double check", runner.requests[-2].prompt)
+            self.assertEqual(sum(e["event"] == "marker_rejected" for e in read_events(root)), 3)
+
+    def test_only_final_commands_apply_and_stop_preserves_pending_guidance_on_resume(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "get data"}])
+        stop = 'BUILD_WHEEL_DECISION {"action":"stop","reason":"user requested a pause"}'
+        note = 'BUILD_WHEEL_STEER {"task":"fetch","mode":"after","note":"use local data"}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root)
+            store.command("what is running?", None)
+            store.command("change fetch and stop", None)
+            runner = FakeRunner([AgentResult(0, stop, "", "nothing yet"), AgentResult(0, f"{note}\n{stop}", "")])
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "stopped")
+            self.assertEqual([r.role_name for r in runner.requests], ["coordinator", "coordinator"])
+            self.assertFalse(store.commands_waiting())
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertIn("use local data", runner.requests[-1].prompt)
+
+    def test_commands_are_scoped_to_one_launch_and_a_failed_command_cannot_stop_work(self):
+        plan = compartment_plan([{"id": "fetch", "role": "lab", "prompt": "get data"}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            store = RunStore(root)
+            store.save({"started_at": 2})
+            store.command("old", 1)
+            store.command("new", 2)
+            runner = FakeRunner([AgentResult(1, 'BUILD_WHEEL_DECISION {"action":"stop"}', "unavailable")])
+            self.assertEqual(RunEngine(root, plan, runner, "run1").run()["status"], "completed")
+            self.assertEqual([r.role_name for r in runner.requests], ["coordinator", "lab"])
+            self.assertEqual(sum(e["event"] == "command_failed" for e in read_events(root)), 2)
 
 
 class PersonTests(unittest.TestCase):

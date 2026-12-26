@@ -146,6 +146,36 @@ class AuditTests(unittest.TestCase):
                 run.assert_not_called()
         self.assertIn("What is the stopping rule?", output)
 
+    def test_risks_reach_the_user_without_blocking_and_older_audits_stay_valid(self):
+        risk = {"location": "tasks.screen", "problem": "The loop has no end", "tell_user": "Watch the round count"}
+        self.run_agent.return_value = verdict(risks=[risk])
+        self.assertIn("warning: Audit risk, tasks.screen: The loop has no end → Watch the round count", self.cmd("check", 0))
+        self.assertIn("The loop has no end", render_project(load_view(self.root)).plain)
+        self.run_agent.return_value = verdict()  # as saved before audits had risks
+        self.cmd("check", 0)
+        self.assertNotIn("risks", json.loads(self.audit.read_text()))
+        with mock.patch("build_wheel.cli.subprocess.Popen") as popen:
+            popen.return_value.pid = 4242
+            self.cmd("start", 0)
+
+    def test_a_reply_in_the_wrong_form_gets_one_more_turn_and_a_remark_is_harmless(self):
+        answer = verdict().output
+        self.run_agent.return_value = AgentResult(0, answer + "\n\nI read only the two snapshots.", "")
+        self.cmd("check", 0)
+        self.run_agent.assert_called_once()
+        for broken, why in ((answer.removeprefix("BUILD_WHEEL_AUDIT "), "expected exactly one"), (answer[:-20], "output limit")):
+            self.run_agent.reset_mock()
+            self.run_agent.side_effect = [AgentResult(0, broken, ""), verdict()]
+            self.cmd("check", 0)
+            first, second = [call.args[0] for call in self.run_agent.call_args_list]
+            self.assertEqual(first.session_id, second.session_id)
+            self.assertTrue(second.prompt.startswith(first.prompt))
+            self.assertIn(why, second.prompt)
+        self.run_agent.reset_mock()
+        self.run_agent.side_effect = [AgentResult(1, answer, "no connection")]  # a failed call isn't a form error
+        self.assertIn("no connection", self.cmd("check", 2))
+        self.run_agent.assert_called_once()
+
     def test_no_brief_fallback_and_no_implicit_audit_on_launch(self):
         self.req.unlink()
         self.assertIn("requirements.json", self.cmd("check", 2))
@@ -212,6 +242,7 @@ class AuditTests(unittest.TestCase):
             verdict(coverage=[]),
             verdict(task="not-a-task"),
             verdict(questions=["Really?"]),
+            verdict(risks=[{"location": "tasks.screen", "problem": "Loops"}]),
             verdict(counterexample="Even doing nothing would pass."),
         ):
             self.run_agent.return_value = verdict()
