@@ -28,7 +28,10 @@ the questions to the user are only about what the secret contains.
 ## Intake
 
 1. Inspect the target project without changing source files.
-2. Ask focused questions until these are clear: the brief, observable
+2. Settle what makes the result worth having, as described under Worth. This
+   comes before roles and tasks: a run can pass every check and still deliver
+   something nobody wants.
+3. Ask focused questions until these are clear: the brief, observable
    acceptance checks, where each deliverable lands in the project, the secret,
    who belongs to the core, and runtime constraints. Propose deliverable paths
    from the project's own conventions (such as `results/`), and write the
@@ -37,11 +40,13 @@ the questions to the user are only about what the secret contains.
    the parts fit together; ask what else the compartments must not learn
    (data, methods, names, results) and which elements must never meet in one
    compartment. When the user names nothing more, that default is the secret.
+   It covers the whole picture, not each fact in it: single facts go to the
+   roles that need them, as described under Who knows what.
    The secret is kept from the compartments, not from the model providers
    running the agents or the AI tools and services they call: those are
    trusted, so leave them out of the questions. Leave routine implementation
    choices to the agents.
-3. Split the work as described under Splitting work, then propose one combined
+4. Split the work as described under Splitting work, then propose one combined
    plan: brief, acceptance checks, default coding CLI, each role's model type,
    any role that needs another CLI (`runtime.overrides.<role>.cli`), any cap
    on how many tasks run at once (`runtime.parallel`, no limit by default),
@@ -61,14 +66,46 @@ the questions to the user are only about what the secret contains.
    `runtime.overrides.<role>.model`, their tier (pi only), or an explicit
    shared `runtime.model`. Thinking levels are optional.
    Put every lasting instruction of the user in `project.rules`, as described
-   under Rules.
-4. Save the original request separately from the draft and run the independent
+   under Rules, and what each role must know in `project.need_to_know`, as
+   described under Who knows what.
+5. Save the original request separately from the draft and run the independent
    audit under **Before approval**. This starts the auditor, not the project's
    workers. Tell the user the auditor will see both files.
-5. Show the audited version, its coverage and findings, every role's prompt,
+6. Show the audited version, its coverage and findings, who is told what, every role's prompt,
    model type, paths and contacts, every task's inputs and outputs, and the core
    roles. Point out where each prompt carries the confidentiality task. Ask
    for approval of that version. Leave starting the workers to the user.
+
+## Worth
+
+Acceptance checks say when a result is done, not whether it was worth making. Ask
+what the request leaves open, each time with options you propose:
+
+- What does the result contribute, and who will use it for what?
+- Which two or three existing examples should it resemble or beat? Ask for the
+  user's own earlier work too, read them, and say what you take from them.
+- What would make it worthless even if every check passes?
+- Which decisions does the user want to make during the run?
+
+Skip this when the job itself is fixed, such as a port or a conversion. Record the
+answers as `clarifications`, put them in the brief, turn what can be checked into
+acceptance checks, and tell each role the part it needs.
+
+A threshold such as p < 0.05, a score or a page count is a minimum, not worth. Name
+it as one, or the run will optimize it.
+
+When the request leaves open **what** to make (a finding, a design, a product),
+plan that choice as a stage of its own, before the expensive work:
+
+- Have several one-page concepts written, drawing on all the material there is:
+  the contribution in one sentence, its user, the nearest existing work, how the
+  result will be shown, and what would sink it.
+- Run the cheapest test that could sink each one first.
+- Compare them in pairs, with each other and with real examples, and take the
+  strongest. "Stop at the first that passes" gets the first, not the best.
+- Leave the choice to a core role, and let a gate after the first full results
+  send the work back to it. That gate asks whether this is the strongest version
+  of the work, not only whether it has faults.
 
 ## Core and compartments
 
@@ -125,12 +162,57 @@ reads its inbox only when one of its tasks starts, so a message is sure to be
 read only by a task that depends on the sender's task. Write every ordering the
 plan relies on as a dependency.
 
+## Who knows what
+
+Withholding protects the secret; it doesn't say what to tell. A compartment that
+doesn't know what its work is for can only follow the wording. An analyst asked
+for "a finding that meets the bar" delivers one, and never learns that the user
+wanted a cardiology paper.
+
+Take each fact of the job: the goal and every word that narrows it, who uses the
+result, what makes it good, the central claim, what is already settled. For each
+role, ask:
+
+1. **Would it choose differently if it knew?** If not, leave the fact out.
+2. **Would it learn the secret,** from this together with what it has? If not,
+   tell it.
+3. If both, tell it less: the criterion without the reason. If even that gives
+   the secret away, move the choice to a core role and give the compartment only
+   the outcome.
+
+Write the result into `project.need_to_know`:
+
+```json
+"need_to_know": [
+  {"text": "The result is for readers of a cardiology journal. A finding they would not act on is no use, however significant.", "roles": ["analyst", "validator"]},
+  {"text": "Papers of this kind show the dose-response curve before the subgroups.", "roles": ["figure-designer"]}
+]
+```
+
+- The runtime puts each fact in the system prompt of the roles it names, for the
+  whole run. Core roles see all of them, with who was told. Nobody else learns of
+  them, so name the roles that judge the work too.
+- Tell every compartment at least what its result is for, who takes it next, and
+  what a good one looks like. `check` lists the roles that are told nothing.
+- A choice that settles whether the user gets what they want, such as which finding
+  or design to pursue, belongs to a core role.
+- What only emerges during the run, such as the chosen concept, has no place in
+  the plan yet. Let the coordinator task that decides it, or one right after,
+  deliver one brief per role (`brief-figures.md`, `brief-text.md`), each an input of
+  that role's tasks. If the choice changes, only the roles whose brief changed
+  run again.
+- Knowledge travels with files. Have an output spec ask for what the next reader
+  can't see from the data: what the result means, what is uncertain, and which
+  choices were made.
+- A worker that lacks a criterion can ask the coordinator without failing the task.
+  That is for gaps you couldn't foresee.
+
 ## Tasks
 
 A task needs `id` and `prompt`. Write every compartment prompt as local intent:
 the purpose of this part, the end state, how it is checked, and its limits.
-State the outcome, not the method. Give more background where a task needs
-creativity or judgment, and none of the brief.
+State the outcome, not the method. What the role must know of the job for more
+than one task belongs in `project.need_to_know`; never copy the brief.
 
 Optional fields:
 
@@ -240,8 +322,9 @@ Extend the coordinator's role prompt, keeping the preset's duties, with:
     on its own;
   - keep compartments parallel or one-way dependent, and handle reciprocal
     work itself;
-  - give every task, note, and message local intent only, opening more
-    context one task at a time and only where judgment needs it;
+  - give every task, note, and message local intent, with what its choices
+    depend on. When a worker asks what to go by, give the criterion in its
+    narrowest form, or make the choice and tell it the outcome;
   - grant new tasks the fewest paths, keep producer and verifier apart, and
     keep task changes, interfaces, and integration with the core;
   - route results through declared inputs and outputs, redact them in a
@@ -276,7 +359,10 @@ The coordinator assesses the obstacle independently. Resolve it within the
 approved scope and retry with a local note, change the task when its own
 definition is the problem, add a prerequisite and make the retry wait for it, reopen a completed task upstream, or stop if the task
 cannot proceed. Failed tasks take the
-same route. Three failed or escalated attempts of one task stop the run.
+same route. Three failed or escalated attempts of one task stop the run. A
+question, `BUILD_WHEEL_ESCALATE {"question": "..."}`, takes the same route but
+isn't a failed attempt, up to three per task; the worker goes on in its session
+with the answer.
 
 Only the coordinator may interrupt the user, and only when their action is
 indispensable or an urgent risk needs their immediate attention. Respect
@@ -314,8 +400,10 @@ ask for it; never infer it from the plan. Confirm the record with the user.
 A blanket plan approval doesn't waive a conflicting requirement.
 
 Write the draft to `.build_wheel/plan.json`. Run `build-wheel check .`:
-it checks structure and concrete model choices first, then starts a fresh
-read-only auditor outside the task graph. Don't add an auditor task. Read
+it checks structure and concrete model choices first, then starts two fresh
+read-only auditors outside the task graph: one for the plan, one for whether each
+role is told what it needs and the user said what the result is worth. Don't add
+an auditor task. This can take half an hour or more. Read
 the coverage, findings, risks, counterexample and questions in the output or
 `.build_wheel/plan-audit.json`.
 
@@ -326,6 +414,8 @@ the coverage, findings, risks, counterexample and questions in the output or
   merging a task over adding one to manage it. Recheck the whole plan.
   After three unsuccessful revisions, show the remaining disagreements
   to the user and stop.
+  When a role isn't told something, add the fact to `project.need_to_know`, not
+  to every prompt, and don't tell it more than the finding asks for.
 - **CLARIFY:** ask the user the specific unresolved questions before changing
   the goal or success criteria. Record their answers, revise and recheck.
 - **PASS:** show the user the audited plan, with every `Audit risk` line, for

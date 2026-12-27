@@ -42,6 +42,7 @@ from .runner import (
     ASSIGN_PREFIX,
     CHANGE_PREFIX,
     DECISION_PREFIX,
+    ESCALATE_PREFIX,
     PASS_PREFIX,
     RERUN_PREFIX,
     REVIEW_PREFIX,
@@ -190,7 +191,9 @@ RETRY_RULES = (
     'When a completed task upstream must run again, for example to act on what the user said, map its id to what it is told in "reopen"; '
     "it runs again, and so does every task after it that its new result reaches, this one included. "
     "Each worker sees its note and nothing else of this decision, not even your earlier notes, so make it complete: "
-    "give it what its task needs and keep the rest of the plan out."
+    "give it what its task needs and keep the rest of the plan out. "
+    "A worker that asks what a choice should go by needs the criterion: give it in the narrowest form that settles the choice. "
+    "If even that would give away what it must not know, choose yourself and tell it the outcome."
 )
 DECISION_FORMS = (
     "Decide how it goes on, and emit one line exactly in one of these forms:\n"
@@ -213,6 +216,7 @@ class RunEngine:
         self.messages = MessageStore(project_root)
         self.tasks = {task.id: task for task in plan.tasks}
         self.failures: dict[str, int] = {}
+        self.questions: dict[str, int] = {}  # task id -> questions it asked the coordinator, which are no failures up to a limit
         # each task run: task, unread messages shown, starting iteration, role instance and control signals
         self.running: dict[Future, tuple[Task, int, int, int, AttemptControl]] = {}
         self.pool: ThreadPoolExecutor | None = None
@@ -375,6 +379,11 @@ class RunEngine:
                 lines.append(f"{rule.text} (for work you judge)")
         return lines
 
+    def _facts(self, name: str) -> list[str]:
+        """What the plan tells a role about the job. Core roles know the job; they see who else was told what."""
+        core = is_core(self.plan.roles[name])
+        return [fact.text + (f" (told to {', '.join(fact.roles)})" if core else "") for fact in self.plan.need_to_know if core or name in fact.roles]
+
     def _asks(self) -> tuple[str, ...]:
         """Everything the user asked for, before and during the run, oldest first."""
         return (
@@ -501,7 +510,7 @@ class RunEngine:
         }
         earlier, new = self.messages.for_role(task.role)
         told = [self._inputs(task), [message.body for message in (*earlier, *new)], self.replies.get(task.id, [])]
-        workers = [[self.plan.roles[name].to_dict(), self._rules(name)] for name in (task.role, *([task.review.by] if task.review else []))]
+        workers = [[self.plan.roles[name].to_dict(), self._rules(name), self._facts(name)] for name in (task.role, *([task.review.by] if task.review else []))]
         return _fingerprint(json.dumps([task.to_dict(), workers, inputs, told], sort_keys=True))
 
     def _delivery(self, task: Task, folder: Path) -> dict[str, str]:
@@ -852,7 +861,7 @@ class RunEngine:
             model=runtime["model"],
             cli=runtime["cli"],
             thinking=runtime["thinking"],
-            system=tier_system_prompt(model_plan.tier_for(task.role), system_prompt(task.role, role, self._rules(task.role))),
+            system=tier_system_prompt(model_plan.tier_for(task.role), system_prompt(task.role, role, self._rules(task.role), self._facts(task.role))),
         )
 
     def _assign(self, state: GraphState, tasks: list[Task]) -> None:
@@ -908,6 +917,7 @@ class RunEngine:
         running = {task.id for task, *_ in self.running.values()}
         for task_id in reset:
             self.failures.pop(task_id, None)
+            self.questions.pop(task_id, None)
             self._drop_notes(task_id)  # guidance for the superseded attempt
             if task_id not in running:  # a running one is moved once it finishes
                 self._set_aside(task_id)
@@ -1090,6 +1100,7 @@ class RunEngine:
             self.replies.setdefault(task_id, []).extend(said)
             self._drop_notes(task_id)  # the person's answer supersedes the coordinator's earlier guidance
             self.failures.pop(task_id, None)  # fresh attempts, as start gives
+            self.questions.pop(task_id, None)
             self.store.activity.emit("user_reply", role="user", task=task_id, detail=" / ".join(said) or "retry as is")
             if self.proposal and self.proposal["gate"] == task_id:
                 continue  # that one waits for approve or reject
@@ -1260,8 +1271,13 @@ class RunEngine:
                 detail += f" ({left} minor finding{'s' * (left != 1)} left open)"
             self.store.activity.emit("task_completed", role=task.role, task=task.id, detail=detail)
         else:
-            failure = f"escalated: {escalated}" if escalated else result.error or f"agent exited with status {result.exit_code}"
-            self.failures[task_id] = self.failures.get(task_id, 0) + 1
+            asker = reviews[-1] if reviews and _stop_reason(reviews[-1].output) else result
+            question = escalated and first_marker(asker.output, ESCALATE_PREFIX, "question")
+            if question:
+                self.questions[task_id] = self.questions.get(task_id, 0) + 1
+                question = self.questions[task_id] <= MAX_ATTEMPTS  # one that keeps asking isn't helped by answers
+            failure = f"{'asks' if question else 'escalated'}: {escalated}" if escalated else result.error or f"agent exited with status {result.exit_code}"
+            self.failures[task_id] = self.failures.get(task_id, 0) + (not question)
             gave_up = self.failures[task_id] >= MAX_ATTEMPTS
             if gave_up:
                 failure += f" (gave up after {MAX_ATTEMPTS} attempts)"
@@ -1274,7 +1290,10 @@ class RunEngine:
             else:
                 state["current"] = task_id
             state["failure"] = failure
-            self.store.activity.emit("task_failed", role=task.role, task=task.id, detail=failure)
+            if question:
+                self.store.activity.emit("task_asked", role=task.role, task=task.id, detail=escalated)
+            else:
+                self.store.activity.emit("task_failed", role=task.role, task=task.id, detail=failure)
         self._persist(state)
         return state
 

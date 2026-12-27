@@ -161,9 +161,11 @@ changes as user statements. The CLI cannot authenticate a transcript:
 review this file before approving the plan.
 
 `build-wheel check .` performs local structural checks first. If they pass,
-it makes a **fresh model call** in a separate session. The built-in auditor
-can read only the two input snapshots inside the project, cannot write to
-the project and is not a task in the plan. It uses the plan's default CLI
+two built-in auditors each make a **fresh model call** in a session of their own.
+The plan auditor reads the two input snapshots. The need auditor reads your
+request and, for each compartment, only the text that role will receive. Neither
+can read anything else in the project or write to it, and neither is a task in
+the plan. Together they can take half an hour or more on a large plan. They use the plan's default CLI
 (pi, Claude Code or Codex) with the `dirty` model selected in the plan.
 The same sandbox and provider trust limits described above
 apply. Don't put secrets in either file.
@@ -179,7 +181,13 @@ the run as the runtime would execute it:
   outcome is settled, records the runtime keeps already, needless complexity.
   Compartments, independent verifiers and roles you asked for are not waste.
 
-It also looks for a path where every gate passes but the user goal is unmet.
+The need auditor checks whether each role is told what its choices depend on (see
+[Who is told what](#who-is-told-what)), and whether you have said what the result
+adds and for whom, what it should resemble, and what would make it worthless. For
+an open job, such as finding a result or designing a product, a missing answer
+becomes a question to you and blocks the PASS.
+
+The plan auditor also looks for a path where every gate passes but the user goal is unmet.
 For example, a reproducible negative study doesn't satisfy a request to
 continue exploring until a novel lead is found. Limits and the outcome when no
 lead qualifies need explicit agreement.
@@ -430,6 +438,32 @@ rejects contacts that are not present in the plan. Tasks whose dependencies are
 done run in parallel, with no limit unless `runtime.parallel` sets one; tasks that write a
 common project path take turns. A message is sure to be read only by a task
 that depends on the sender's task.
+
+## Who is told what
+
+Compartments don't see the brief, but a role that doesn't know what its work is for
+can only follow its wording. `project.need_to_know` tells each role the facts its
+choices depend on, and nothing more:
+
+```json
+"need_to_know": [
+  {"text": "The result is for readers of a cardiology journal.", "roles": ["analyst", "validator"]}
+]
+```
+
+The runtime puts each fact in the system prompt of the roles it names, which must
+be given, and of no other compartment. Core roles see every fact with who was told
+it. `check` warns about roles that are told nothing. The need auditor must state for
+every compartment what it decides and what it needs to know, and quote the words
+that tell it. The runtime checks each quote against the text that role gets, and a
+gap blocks the PASS. The TUI lists all facts
+for your approval. What only emerges during the run reaches roles as a declared
+input, such as a brief the coordinator writes after a decision.
+
+A worker or reviewer that lacks a criterion can ask the coordinator with
+`BUILD_WHEEL_ESCALATE {"question": "..."}`. The coordinator answers with what that
+role may know, or makes the choice itself, and the worker goes on in its session.
+Questions aren't failed attempts, up to three per task; Activity shows them.
 
 ## Your rules
 

@@ -50,6 +50,7 @@ EVENTS = {
     "task_started": ("▶", "yellow", "{role} started {task}"),
     "task_completed": ("✓", "green", "{role} finished {task}"),
     "task_failed": ("✗", "red", "{role} failed {task}: {detail}"),
+    "task_asked": ("?", "magenta", "{role} asks the coordinator about {task}: {detail}"),
     "task_blocked": ("⊘", "red", "{role} is blocked on {task}, needs: {detail}"),
     "marker_rejected": ("⚠", "yellow", "{role} line dropped in {task}: {detail}"),
     "task_created": ("+", "cyan", "{task} added for {role} {detail}"),
@@ -82,7 +83,7 @@ EVENTS = {
 }
 # A tool error isn't a task failure. Only lifecycle events change a task's status.
 LIFECYCLE = {
-    "task_created", "task_assigned", "task_started", "task_completed", "task_blocked", "task_failed",
+    "task_created", "task_assigned", "task_started", "task_completed", "task_blocked", "task_failed", "task_asked",
     "decision_requested", "decision_challenged", "decision_retry", "decision_failed", "decision_stopped",
     "task_superseded", "rerun", "rerun_rejected", "user_reply", "user_attached", "user_detached",
 }
@@ -566,6 +567,11 @@ def render_project(view: RunView) -> Text:
         for number, rule in enumerate(view.plan.rules, 1):
             text.append(f"{number:>2}. ", "dim")
             text.append(rule.text).append(f"  for {', '.join(rule.roles) or 'every role'}\n", "dim")
+    if view.plan.need_to_know:
+        text.append(f"\nWho is told what ({len(view.plan.need_to_know)}), besides the core\n", "bold")
+        for number, fact in enumerate(view.plan.need_to_know, 1):
+            text.append(f"{number:>2}. ", "dim")
+            text.append(fact.text).append(f"  to {', '.join(fact.roles)}\n", "dim")
     text.append("\nBrief\n", "bold")
     text.append(view.plan.brief)
     if notes:

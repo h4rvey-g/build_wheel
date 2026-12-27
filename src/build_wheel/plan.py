@@ -140,6 +140,13 @@ def check_plan(plan: Plan, root: Path) -> list[tuple[str, str]]:
     findings.extend(_model_findings(plan))
     if "coordinator" not in plan.roles:
         findings.append(("warning", "no coordinator, so any failed or escalated task ends the run"))
+    working = {name for task in plan.tasks for name in (task.role, task.review.by if task.review else None) if name}
+    told = {name for fact in plan.need_to_know for name in fact.roles}
+    untold = [name for name in plan.roles if name in working - told and not is_core(plan.roles[name])]
+    if untold:
+        findings.append(
+            ("warning", f"told nothing of what their work is for, so they can only follow its wording: {', '.join(untold)}; give each what it needs in project.need_to_know")
+        )
     unassigned = [task.id for task in plan.tasks if task.role is None]
     if unassigned:
         findings.append(

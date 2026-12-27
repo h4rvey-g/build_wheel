@@ -233,18 +233,18 @@ class Task:
 
 @dataclass(frozen=True)
 class Rule:
-    """An instruction of the user that holds for the whole run, in the user's own words."""
+    """An instruction of the user that holds for the whole run, in the user's own words, or a fact of the job to tell."""
 
     text: str
     roles: tuple[str, ...] = ()  # the roles it is for; empty: every role
 
     @classmethod
-    def from_dict(cls, value: Any, roles: Iterable[str]) -> "Rule":
+    def from_dict(cls, value: Any, roles: Iterable[str], what: str = "rule") -> "Rule":
         if not isinstance(value, dict) or not isinstance(value.get("text"), str) or not value["text"].strip():
-            raise PlanError("each rule needs the user's words in `text`")
-        names = string_list(value.get("roles", []), "rule roles")
+            raise PlanError(f"each {what} needs its words in `text`")
+        names = string_list(value.get("roles", []), f"{what} roles")
         if unknown := set(names) - set(roles):
-            raise PlanError(f"rule {value['text']!r} is for unknown roles: {sorted(unknown)}")
+            raise PlanError(f"{what} {value['text']!r} is for unknown roles: {sorted(unknown)}")
         return cls(value["text"].strip(), names)
 
     def to_dict(self) -> dict[str, Any]:
@@ -380,6 +380,7 @@ class Plan:
     version: int = 1
     tiers: dict[str, dict[str, str]] = field(default_factory=dict)
     rules: tuple[Rule, ...] = ()
+    need_to_know: tuple[Rule, ...] = ()  # facts of the job, each with the roles that are told it
 
     def tier_for(self, role: str) -> str | None:
         """A worker's explicit model or non-pi CLI supersedes its tier."""
@@ -441,6 +442,10 @@ class Plan:
         if not isinstance(raw_rules, list):
             raise PlanError("project.rules must be a list")
         rules = tuple(Rule.from_dict(rule, roles) for rule in raw_rules)
+        raw_facts = project.get("need_to_know", [])
+        if not isinstance(raw_facts, list) or not all(isinstance(fact, dict) and fact.get("roles") for fact in raw_facts):
+            raise PlanError("project.need_to_know must be a list of facts, each with the `roles` that are told it")
+        need_to_know = tuple(Rule.from_dict(fact, roles, "need_to_know entry") for fact in raw_facts)
         unknown_overrides = set(role_runtime) - set(roles)
         if unknown_overrides:
             raise PlanError(f"runtime overrides use unknown roles: {sorted(unknown_overrides)}")
@@ -492,6 +497,7 @@ class Plan:
             parallel=parallel,
             tiers=tiers,
             rules=rules,
+            need_to_know=need_to_know,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -501,6 +507,7 @@ class Plan:
                 "brief": self.brief,
                 "acceptance": list(self.acceptance),
                 **({"rules": [rule.to_dict() for rule in self.rules]} if self.rules else {}),
+                **({"need_to_know": [fact.to_dict() for fact in self.need_to_know]} if self.need_to_know else {}),
             },
             "runtime": {
                 "cli": self.default_cli,

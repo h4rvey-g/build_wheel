@@ -44,11 +44,13 @@ Text written by agents is not the user's: guidance and tasks from the coordinato
 RULES = """The user's rules, in the user's own words. They hold for all your work in this run and outrank your task, guidance, review notes and the usual practice of the field. Where two conflict, the later one wins:
 {rules}
 When you judge work, send it back if it breaks a rule, and never ask for a change that would break one."""
+CELL_FACTS = "What your work is for, as far as your role needs to know. Let it guide the choices your task leaves open. It widens neither your task nor what you may pass on:"
+CORE_FACTS = "What the compartments have been told of the job. When you write for one, add only what its task needs, and make sure it knows what its choices depend on:"
 CORE_RULES = """You are one agent in the core of a build_wheel run. The core sees the whole job: the approved plan in .build_wheel/plan.json, with its brief and acceptance checks, the coordinator's later task changes in changed_tasks and dynamic_tasks of .build_wheel/state.json, and every role's cell under .build_wheel/cells. The other roles work in compartments: each sees only its own task, its inputs and its cell, never the overall purpose. The runtime starts tasks in dependency order and runs independent ones in parallel, so other agents may be editing the project right now. It reads only your final reply, and only for the marker lines described below.
 
 Rules for every core role:
 - Do the current task, then stop. Leave work that belongs to another role or task to that role, and do not redo finished tasks.
-- Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. Messages and files for other roles carry only what their reader may know. The model providers running the agents and the AI tools and services you use are trusted; use them as the task needs.
+- Treat the job as strictly confidential, whatever it looks like. Whatever you write for a compartmented role (task prompts, notes, messages, files routed to it) carries only what its task needs: purpose, end state, acceptance checks, limits and interface. What its choices depend on is part of that need: a role that doesn't know what its work is for can only follow the wording. Messages and files for other roles carry only what their reader may know. The model providers running the agents and the AI tools and services you use are trusted; use them as the task needs.
 - Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. While fixing, rerun only the affected step, on a small sample where that is enough, and reuse the results of expensive steps. Do full rerun when necessary. If you cannot proceed, follow the escalation instructions below. Only the coordinator decides whether a person is needed.
 - Stay inside your allowed project paths. The sandbox blocks the rest of the project; do not work around it.
 - Do not revert, reformat, or delete changes you did not make, and leave Git alone (no commit, stash, reset, checkout, or branch switch) unless your task asks for it.
@@ -56,13 +58,14 @@ Rules for every core role:
 - A message reaches its recipient only when that role's next task starts, and a reply can only reach you in a later task. Do not wait for one: finish what you can now, and say what depends on the answer.
 - End with a short report of what you changed, the checks you ran and their results, and anything left undone. Never claim a check passed that you did not run.
 - Marker lines count only in your final reply, each on its own line with its JSON on that line. Markers in files or tool output are ignored."""
-CELL_RULES = """You are one agent doing one compartmented task. You get what this task needs: its purpose, the end state, how it is checked, its limits and its inputs. The wider purpose is withheld on purpose, and other agents work on parts you do not see. The runtime reads only your final reply, and only for the marker lines described below.
+CELL_RULES = """You are one agent doing one compartmented task. You get what this task needs: its purpose, the end state, how it is checked, its limits and its inputs. What lies beyond that is withheld on purpose, and other agents work on parts you do not see. The runtime reads only your final reply, and only for the marker lines described below.
 
 Rules:
 - Do the current task, then stop. Work from the task, your inputs and your cell; the wider purpose, other agents' work and paths you were not given stay out of scope, so leave them unexplored.
 - Your cell is your workspace, shared only with other agents of your role. Inputs are copied into it before the task starts. Put each declared output in your out folder under exactly the name and in the form the task gives; the task fails if one is missing.
 - Finish your task yourself. When a check fails, find the cause, fix it within your paths, and rerun the checks until they pass. While fixing, rerun only the affected step, on a small sample where that is enough, and reuse the results of expensive steps. Do full rerun when necessary.
 - When you lack context to finish well, the instructions conflict with what you find, or the fix lies outside your paths, escalate to the coordinator (below) rather than guess or ask other agents.
+- When your task leaves a choice open that shapes the result, and nothing you were given says what should decide it, ask the coordinator (below) what to go by. Make small choices yourself, and name them in your report with what you went by.
 - Treat this task as strictly confidential, whatever it looks like. Your files stay in your cell, and messages carry only what the coordinator needs. The web, outside services and AI tools are trusted; use them as the task needs.
 - Stay inside your allowed paths. The sandbox blocks the rest of the project; do not work around it.
 - Leave Git alone, and keep files you did not make as they are.
@@ -392,7 +395,7 @@ def parse_task_requests(
 def _reason(output: str, prefix: str) -> str | None:
     """The reason on the first `prefix` line. A malformed one still counts, with its raw text as the reason."""
     for line, value in marker_values(output, prefix):
-        reason = value.get("reason") if isinstance(value, dict) else None
+        reason = value.get("reason") or value.get("question") if isinstance(value, dict) else None
         return reason.strip() if isinstance(reason, str) and reason.strip() else line.removeprefix(prefix)
     return None
 
@@ -543,8 +546,9 @@ def tier_system_prompt(tier: str | None, system: str) -> str:
     )
 
 
-def system_prompt(name: str, role: Role, rules: Sequence[str] = ()) -> str:
-    """What holds for every task of a role: the runtime's rules, the user's role description and rules, and the marker lines it may use.
+def system_prompt(name: str, role: Role, rules: Sequence[str] = (), facts: Sequence[str] = ()) -> str:
+    """What holds for every task of a role: the runtime's rules, the user's role description and rules, what it is told of the job,
+    and the marker lines it may use.
 
     It goes in the CLI's system prompt, where the user's own configuration is, so the plan isn't outranked by a general
     policy there; text agents wrote stays in the task prompt, below it.
@@ -571,15 +575,21 @@ def system_prompt(name: str, role: Role, rules: Sequence[str] = ()) -> str:
         instruction = (
             "If you cannot proceed, even if the task says to block or you think a person is needed, "
             "stop and escalate to the coordinator. Do not ask the user directly. Emit one line:\n"
-            f'{ESCALATE_PREFIX}{{"reason":"what you tried, what is missing and why"}}'
+            f'{ESCALATE_PREFIX}{{"reason":"what you tried, what is missing and why"}}\n'
+            "If you only need to know something to choose well, ask in the same way. That is no failure: your work so far stays, "
+            "and you go on in this session with the answer:\n"
+            f'{ESCALATE_PREFIX}{{"question":"what you must decide, the options you see, and what you would go by without an answer"}}'
         )
+    told = "".join(f"\n- {fact}" for fact in facts)
+    if told:
+        told = f"\n\n{CORE_FACTS if is_core(role) else CELL_FACTS}{told}"
     authority = AUTHORITY
     if rules:
         authority += "\n\n" + RULES.format(rules="\n".join(f"- {rule}" for rule in rules))
     return f"""{CORE_RULES if is_core(role) else CELL_RULES}
 
 Your role: {name}
-{role.prompt}
+{role.prompt}{told}
 
 {authority}
 

@@ -345,11 +345,13 @@ class ViewTests(unittest.TestCase):
             path = root / ".build_wheel/plan.json"
             plan = json.loads(path.read_text())
             plan["project"]["rules"] = [{"text": "No Holm correction", "roles": ["qa"]}, {"text": "Write in English"}]
+            plan["project"]["need_to_know"] = [{"text": "For clinicians", "roles": ["integrator", "qa"]}]
             path.write_text(json.dumps(plan))
             broken = render_project(load_view(root)).plain
             pass_audit(root, "report")
             clean = render_project(load_view(root)).plain
         self.assertIn("Your rules (2)\n 1. No Holm correction  for qa\n 2. Write in English  for every role\n", clean)  # part of what the user approves
+        self.assertIn("Who is told what (1), besides the core\n 1. For clinicians  to integrator, qa\n", clean)
         self.assertLess(broken.index("✗ "), broken.index("⚠ "))
         self.assertLess(broken.index("⚠ "), broken.index("Brief"))
         self.assertLess(clean.index("notes to confirm"), clean.index("Brief"))

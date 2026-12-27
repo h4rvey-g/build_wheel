@@ -1291,6 +1291,69 @@ class SteeringTests(unittest.TestCase):
             self.assertEqual(sum(e["event"] == "command_failed" for e in read_events(root)), 2)
 
 
+class NeedToKnowTests(unittest.TestCase):
+    """Each role is told the facts its choices depend on and no others, and can ask for one it lacks."""
+
+    FACT = {"text": "For cardiology readers", "roles": ["lab"]}
+    TASKS = [
+        {"id": "draw", "role": "lab", "prompt": "draw"},
+        {"id": "tally", "role": "stats", "prompt": "tally"},
+        {"id": "final", "role": "qa", "prompt": "verify", "depends_on": ["draw", "tally"], "gate": {"may_rerun_from": ["draw"], "approve": "auto"}},
+    ]
+    ASK = 'BUILD_WHEEL_ESCALATE {"question":"by size or by date?"}'
+
+    def run_it(self, root, outputs):
+        data = compartment_plan([]).to_dict()
+        data["project"]["need_to_know"], data["tasks"] = [self.FACT], self.TASKS
+        plan, runner = Plan.from_dict(data), ScriptedRunner({"final": [PASS], **outputs})
+        self.assertEqual(Plan.from_dict(plan.to_dict()), plan)
+        return RunEngine(root, plan, runner, "run1").run()["status"], runner, read_events(root)
+
+    def test_a_fact_reaches_the_roles_it_names_and_the_core_with_who_was_told(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, runner, _ = self.run_it(Path(directory), {})
+        system = {item.task.id: item.system for item in runner.requests}
+        self.assertEqual(status, "completed")
+        self.assertIn("as far as your role needs to know", system["draw"])
+        self.assertIn("\n- For cardiology readers\n", system["draw"])
+        self.assertNotIn("cardiology", system["tally"] + "".join(item.prompt for item in runner.requests))
+        self.assertIn("\n- For cardiology readers (told to lab)\n", system["final"])
+        for bad in ([{"text": "x"}], [{"text": "x", "roles": []}], [{"text": "x", "roles": ["nobody"]}], [{"text": " ", "roles": ["lab"]}], "x"):
+            data = compartment_plan([]).to_dict()
+            data["project"]["need_to_know"] = bad
+            with self.assertRaises(ValueError):
+                Plan.from_dict(data)
+
+    def test_a_question_goes_to_the_coordinator_and_is_no_failed_attempt(self):
+        answer = 'BUILD_WHEEL_DECISION {"action":"retry","note":"by date"}'
+        fail = 'BUILD_WHEEL_ESCALATE {"reason":"stuck"}'
+        with tempfile.TemporaryDirectory() as directory:
+            outputs = {"draw": [self.ASK, fail, self.ASK, fail, "done"], "decide-draw": [answer] * 4}
+            status, runner, events = self.run_it(Path(directory), outputs)
+        draws = [item for item in runner.requests if item.task.id == "draw"]
+        self.assertEqual((status, len(draws)), ("completed", 5))  # four failures would have ended it at the third
+        self.assertEqual(len({item.session_id for item in draws}), 1)
+        self.assertIn("- by date", draws[1].prompt)
+        brief = next(item.prompt for item in runner.requests if item.task.id == "decide-draw")
+        self.assertIn("needs your decision: asks: by size or by date?", brief)
+        self.assertIn("narrowest form that settles the choice", brief)
+        kinds = Counter(event["event"] for event in events if event.get("task") == "draw")
+        self.assertEqual((kinds["task_asked"], kinds["task_failed"]), (2, 2))
+
+    def test_a_rerun_gives_a_task_its_questions_back(self):
+        back = 'BUILD_WHEEL_RERUN {"from":"draw","reason":"r"}'
+        with tempfile.TemporaryDirectory() as directory:
+            outputs = {"draw": [self.ASK] * 3 + ["done"] + [self.ASK] * 3 + ["done"], "final": [back, PASS]}
+            status, _, events = self.run_it(Path(directory), outputs)
+        self.assertEqual((status, sum(event["event"] == "task_failed" for event in events)), ("completed", 0))
+
+    def test_a_task_that_keeps_asking_fails_in_the_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, runner, events = self.run_it(Path(directory), {"draw": [self.ASK] * 9})
+        self.assertEqual((status, sum(item.task.id == "draw" for item in runner.requests)), ("failed", 6))
+        self.assertIn("gave up after 3 attempts", next(event["detail"] for event in reversed(events) if event["event"] == "task_failed"))
+
+
 class RuleTests(unittest.TestCase):
     """The user's own words reach the roles they are for, last for the run, and are checked at the end."""
 
@@ -1634,7 +1697,8 @@ class ReuseTests(unittest.TestCase):
             **(files or {}),
         }
         runner = self.Files({"final": [*(f'BUILD_WHEEL_RERUN {{"from":"{task}","reason":"r","note":"fix {task}"}}' for task in back), PASS]}, files)
-        self.assertEqual(RunEngine(root, Plan.from_dict(data), runner, "run1").run()["status"], "completed")
+        self.plan = Plan.from_dict(data)
+        self.assertEqual(RunEngine(root, self.plan, runner, "run1").run()["status"], "completed")
         return runner, [item.task.id for item in runner.requests]
 
     FIRST = ["choose", "fit", "draw", "write", "final"]
@@ -1694,6 +1758,16 @@ class ReuseTests(unittest.TestCase):
                 with mock.patch(f"{__name__}.PASS", proven(1)):
                     _, order = self.run_it(root, ["choose"])
         self.assertEqual([item for item in order if not item.startswith("steer-")], [*self.FIRST, "choose", "draw", "write", "final"])
+
+    def test_a_fact_told_since_its_last_run_ends_the_reuse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_it(Path(directory), ["choose"])
+            engine = RunEngine(Path(directory), self.plan, FakeRunner(), "run1")
+            before = engine._basis(engine.tasks["draw"])
+            told = {"project": {**self.plan.to_dict()["project"], "need_to_know": [{"text": "x", "roles": ["lab"]}]}}
+            engine.plan = Plan.from_dict({**self.plan.to_dict(), **told})
+            self.assertNotEqual(engine._basis(engine.tasks["draw"]), before)
+            self.assertEqual(engine._basis(engine.tasks["fit"]), RunEngine(Path(directory), self.plan, FakeRunner(), "run1")._basis(engine.tasks["fit"]))
 
     def test_a_rerun_starts_from_a_copy_of_the_earlier_files_and_the_note(self):
         with tempfile.TemporaryDirectory() as directory:

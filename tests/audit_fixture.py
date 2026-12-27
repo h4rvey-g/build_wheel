@@ -14,6 +14,8 @@ def verdict(task="verify", **changes):
         "verdict": "PASS",
         "summary": "The gate verifies the requested result.",
         "coverage": [{"requirement": "Verify the result", "status": "covered", "tasks": [task], "evidence": "Final gate"}],
+        "informed": [],
+        "worth": {"open": False},
         "findings": [],
         "questions": [],
         "counterexample": None,

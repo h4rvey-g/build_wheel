@@ -9,7 +9,8 @@ from unittest import mock
 from audit_fixture import verdict
 
 from build_wheel.cli import main
-from build_wheel.plan_audit import user_asks
+from build_wheel.plan import load_plan
+from build_wheel.plan_audit import load_audit, user_asks
 from build_wheel.runner import AgentResult, SubprocessRunner
 from build_wheel.tui import load_view, render_project
 
@@ -23,7 +24,12 @@ class AuditTests(unittest.TestCase):
         self.plan = self.folder / "plan.json"
         self.req = self.folder / "requirements.json"
         self.audit = self.folder / "plan-audit.json"
-        self.run_agent = self.enterContext(mock.patch.object(SubprocessRunner, "run", return_value=verdict()))
+        self.run_agent, self.need_agent = mock.Mock(return_value=verdict()), mock.Mock(return_value=verdict())
+
+        def run(_, request, *args):
+            return (self.need_agent if request.role_name == "need-auditor" else self.run_agent)(request, *args)
+
+        self.enterContext(mock.patch.object(SubprocessRunner, "run", run))
         self.enterContext(mock.patch("build_wheel.plan.models_path", return_value=self.root / "models.json"))
         self.cmd("init", 0)
         self.data = json.loads(self.plan.read_text())
@@ -41,6 +47,65 @@ class AuditTests(unittest.TestCase):
         ]
         self.plan.write_text(json.dumps(self.data))
         self.req.write_text(json.dumps({"original_prompt": "Verify the result"}))
+
+    def test_a_role_not_told_what_its_choices_depend_on_and_an_unsaid_worth_block_the_pass(self):
+        data = json.loads(self.plan.read_text())
+        data["roles"]["lab"] = {"prompt": "measure", "permissions": {}}
+        data["runtime"]["overrides"]["lab"] = {"model": "worker/model"}
+        data["project"].update(need_to_know=[{"text": "For heart\n doctors, not for the press", "roles": ["lab"]}], rules=[{"text": "In English"}])
+        data["tasks"].insert(0, {"id": "source", "role": "integrator", "prompt": "supply", "outputs": {"raw.csv": "one row per visit"}})
+        data["tasks"].insert(1, {"id": "measure", "role": "lab", "prompt": "cut it", "depends_on": ["source"], "inputs": {"source": ["raw.csv"]}})
+        data["tasks"][-1]["depends_on"] += ["source", "measure"]
+        self.plan.write_text(json.dumps(data))
+
+        def told(quote):
+            return {"role": "lab", "decides": "the cut", "needs": [{"fact": "the audience", "quote": quote}]}
+
+        known, said = told("for heart doctors ... the press"), {"open": True, "contribution": "a tool", "resembles": "paper A", "worthless_if": "nobody can use it"}
+        for changes, problem in (
+            ({"informed": []}, "informed needs one row for each of lab"),
+            ({"informed": [known, {**known, "role": "qa"}]}, "and no other"),
+            ({"informed": [told(" ")]}, "each with a quote or null"),
+            ({"informed": [{**known, "needs": []}]}, "each with a quote or null"),
+            ({"informed": [told(data["project"]["brief"])]}, "aren't in the text that role receives"),
+            ({"informed": [known], "worth": {}}, "worth needs open"),
+            ({"informed": [known], "worth": {**said, "resembles": None}}, "the user never said resembles"),
+        ):
+            with self.subTest(problem):
+                self.need_agent.side_effect = [verdict(**changes)] * 2
+                self.assertIn(problem, self.cmd("check", 2))
+        self.run_agent.assert_not_called()  # an audit that can't be read ends the check
+        for quote in ("for heart doctors ... the press", "one row per visit", "in english", "cut it", "measure"):
+            self.need_agent.side_effect = [verdict(informed=[told(quote)], worth=said)]
+            self.assertIn("note: lab decides the cut → is told the audience", self.cmd("check", 0))
+        request, role, root, history = self.need_agent.call_args.args
+        self.assertEqual({root / path for path in role.permissions.read}, {history / "requirements.json", history / "received.md"})
+        self.assertNotIn(data["project"]["brief"], (history / "received.md").read_text())
+        self.assertNotEqual(request.session_id, self.run_agent.call_args.args[0].session_id)
+        self.need_agent.side_effect = [verdict(informed=[told(None)], worth=said)]
+        output = self.cmd("check", 2)
+        self.assertIn("Plan audit REVISE", output)  # though the other auditor passed it
+        self.assertIn("lab decides the cut → isn't told the audience", output)
+        self.assertIn("tell it in project.need_to_know", output)
+        self.need_agent.side_effect = [verdict(informed=[known], worth={**said, "resembles": None}, questions=["Like which paper?"])]
+        output = self.cmd("check", 2)
+        self.assertIn("Plan audit CLARIFY", output)
+        self.assertIn("Ask the user: Like which paper?", output)
+
+    def test_an_auditor_that_thought_until_its_output_limit_answers_with_less_thinking(self):
+        for reply, level in (("", "low"), ("no decision", "high")):
+            self.run_agent.reset_mock()
+            self.run_agent.side_effect = [AgentResult(0, reply, ""), verdict()]
+            self.cmd("check", 0)
+            self.assertEqual([call.args[0].thinking for call in self.run_agent.call_args_list], ["high", level])
+
+    def test_an_audit_from_before_these_checks_still_stands(self):
+        self.cmd("check", 0)
+        record = json.loads((self.folder / "plan-audit.json").read_text())
+        del record["informed"], record["worth"]
+        for path in (self.folder / "plan-audit.json", self.folder / "plan-history" / record["audit_id"] / "plan-audit.json"):
+            path.write_text(json.dumps(record))
+        self.assertEqual(load_audit(self.root, load_plan(self.plan))["verdict"], "PASS")
 
     def test_a_changed_snapshot_of_the_requirements_blocks_the_launch(self):
         self.cmd("check", 0)

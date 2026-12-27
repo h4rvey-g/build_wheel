@@ -112,6 +112,16 @@ class PlanTests(unittest.TestCase):
         self.assertIn("field reviews work of integrator, lab, so it sees more than one compartment", messages)
         self.assertIn("reach only core roles: measure/m.csv", messages)
 
+    def test_check_names_the_compartments_that_are_told_nothing_of_what_their_work_is_for(self):
+        data = template_plan()
+        data["roles"].update({name: {"prompt": name, "permissions": {}} for name in ("maker", "judge", "spare")})
+        data["tasks"] = [{"id": "make", "role": "maker", "prompt": "make", "review": {"by": "judge"}}, {"id": "ship", "role": "integrator", "prompt": "ship"}]
+        for told, named in (([], "maker, judge;"), (["maker"], ": judge;"), (["maker", "judge"], None)):
+            data["project"]["need_to_know"] = [{"text": "For clinicians", "roles": told}] if told else []
+            messages = [message for _, message in check_plan(Plan.from_dict(data), Path("/nonexistent")) if "told nothing" in message]
+            self.assertEqual(len(messages), bool(named))
+            self.assertIn(named or "", "".join(messages))
+
     def test_check_warns_when_the_final_verdict_lies_outside_the_core(self):
         data = template_plan()
         data["roles"]["judge"] = {"prompt": "judge", "permissions": {}}
